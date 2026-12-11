@@ -1,0 +1,100 @@
+menu "STM32WB55 USB-Ethernet UART-TCP Gateway"
+
+config APP_TCP_PORT
+	int "TCP listening port for UART<->TCP bridge"
+	default 4501
+	range 1 65535
+	help
+	  TCP port on which the firmware accepts a client connection and
+	  bridges raw bytes bidirectionally with the configured UART.
+
+config APP_UART_RX_RING_BUF_SIZE
+	int "UART RX ring buffer size (bytes)"
+	default 2048
+	range 256 16384
+	help
+	  Ring buffer capacity for bytes received on the UART waiting to be
+	  transmitted to the connected TCP client.
+
+config APP_UART_TX_RING_BUF_SIZE
+	int "UART TX ring buffer size (bytes)"
+	default 2048
+	range 256 16384
+	help
+	  Ring buffer capacity for bytes received from the TCP client waiting
+	  to be transmitted on the UART.
+
+config APP_NET_DHCPV4
+	bool "Configure USB gadget network interface as DHCPv4 client"
+	default y
+	depends on NET_DHCPV4
+	help
+	  When enabled, the firmware starts Zephyr's DHCPv4 client on the USB
+	  CDC-NCM Ethernet interface to obtain an IPv4 address, netmask, and
+	  gateway automatically from the USB host. Disable this option to use
+	  the static IPv4 settings below instead.
+
+if !APP_NET_DHCPV4
+
+config APP_NET_STATIC_IPV4_ADDR
+	string "Static IPv4 address"
+	default "192.0.2.1"
+
+config APP_NET_STATIC_IPV4_NETMASK
+	string "Static IPv4 netmask"
+	default "255.255.255.0"
+
+config APP_NET_STATIC_IPV4_GW
+	string "Static IPv4 gateway"
+	default "192.0.2.2"
+
+endif # !APP_NET_DHCPV4
+
+menu "USB Device Identity"
+
+config APP_USBD_VID
+	hex "USB Vendor ID"
+	default 0x2fe3
+	help
+	  USB Vendor ID exposed by the USB CDC-NCM gadget. Defaults to the
+	  Zephyr test VID; replace with your own VID for production builds.
+
+config APP_USBD_PID
+	hex "USB Product ID"
+	default 0x4501
+	help
+	  USB Product ID exposed by the USB CDC-NCM gadget.
+
+config APP_USBD_MANUFACTURER
+	string "USB Manufacturer string"
+	default "STM32WB55 Gateway"
+
+config APP_USBD_PRODUCT
+	string "USB Product string"
+	default "STM32WB55 USB-ETH UART Gate"
+
+config APP_USBD_MAX_POWER
+	int "USB bMaxPower (in 2 mA units)"
+	default 125
+	range 0 250
+	help
+	  Maximum bus power consumption in 2 mA units (125 = 250 mA).
+
+config APP_USBD_SELF_POWERED
+	bool "USB Self-Powered attribute"
+	default n
+
+endmenu
+
+config APP_STATUS_LED
+	bool "Drive Nucleo status LEDs for network, TCP client, and traffic state"
+	default y
+	depends on GPIO
+	help
+	  Drives board led2 (red) when Ethernet is down or has no IPv4 address,
+	  led0 (blue) when no TCP client is connected on port 4501, and blinks
+	  led1 (green) on UART<->TCP data traffic.
+
+endmenu
+
+source "Kconfig.zephyr"

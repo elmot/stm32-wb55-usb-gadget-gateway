@@ -1,0 +1,13 @@
+# Zephyr workspace artifacts managed by west
+/zephyr/
+/modules/
+/bootloader/
+/tools/
+/build/
+/build-*/
+
+# IDE / OS
+*.swp
+*.swo
+*~
+.DS_Store

@@ -1,0 +1,30 @@
+/*
+ * Devicetree overlay for NUCLEO-WB55RG (STM32WB55RG Cortex-M4)
+ *
+ * - Detaches Zephyr console/shell from USART1 so USART1 is dedicated to the
+ *   UART<->TCP bridge at 115200 baud (PB6 TX / PB7 RX).
+ * - Exposes a USB CDC-NCM virtual Ethernet gadget over zephyr_udc0 (PA11/PA12).
+ */
+
+/ {
+	chosen {
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+	};
+
+	aliases {
+		uart-gate = &usart1;
+	};
+
+	cdc_ncm_eth0: cdc_ncm_eth0 {
+		compatible = "zephyr,cdc-ncm-ethernet";
+		/* Locally administered unicast MAC addresses (host vs device) */
+		remote-mac-address = "02005E005301";
+		local-mac-address = [02 00 5e 00 53 02];
+	};
+};
+
+&usart1 {
+	current-speed = <115200>;
+	status = "okay";
+};
