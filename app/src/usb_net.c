@@ -3,13 +3,13 @@
  */
 
 #include "usb_net.h"
+#include "status_led.h"
 
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include <zephyr/device.h>
-#include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net/net_if.h>
@@ -19,30 +19,6 @@
 #include <zephyr/usb/usbd.h>
 
 LOG_MODULE_REGISTER(usb_net, LOG_LEVEL_INF);
-
-#if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led2))
-static const struct gpio_dt_spec net_err_led = GPIO_DT_SPEC_GET(DT_ALIAS(led2), gpios);
-static bool net_err_led_ready;
-
-static void net_err_led_init(void)
-{
-	/* Start ON (red) until Ethernet is UP and an IPv4 address is assigned. */
-	if (gpio_is_ready_dt(&net_err_led) &&
-	    gpio_pin_configure_dt(&net_err_led, GPIO_OUTPUT_ACTIVE) == 0) {
-		net_err_led_ready = true;
-	}
-}
-
-static void net_err_led_set(bool on)
-{
-	if (net_err_led_ready) {
-		(void)gpio_pin_set_dt(&net_err_led, on ? 1 : 0);
-	}
-}
-#else
-static inline void net_err_led_init(void) {}
-static inline void net_err_led_set(bool on) { ARG_UNUSED(on); }
-#endif
 
 static bool iface_has_ipv4_addr(struct net_if *iface)
 {
@@ -65,7 +41,7 @@ static void update_net_err_led(struct net_if *iface)
 {
 	bool ready = (iface != NULL) && net_if_is_up(iface) && iface_has_ipv4_addr(iface);
 
-	net_err_led_set(!ready);
+	status_led_net_set_ready(ready);
 }
 
 static const char *const usbd_blocklist[] = {
@@ -316,8 +292,6 @@ static int configure_network_interface(void)
 int usb_net_init(void)
 {
 	int err;
-
-	net_err_led_init();
 
 	err = init_usbd_stack();
 	if (err != 0) {

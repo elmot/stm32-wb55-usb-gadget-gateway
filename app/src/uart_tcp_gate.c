@@ -3,6 +3,7 @@
  */
 
 #include "uart_tcp_gate.h"
+#include "status_led.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -10,7 +11,6 @@
 #include <string.h>
 
 #include <zephyr/device.h>
-#include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -52,84 +52,6 @@ static K_THREAD_STACK_DEFINE(tcp_server_stack, TCP_SERVER_STACK_SIZE);
 static K_THREAD_STACK_DEFINE(uart_to_tcp_stack, UART_TO_TCP_STACK_SIZE);
 static struct k_thread tcp_server_thread;
 static struct k_thread uart_to_tcp_thread;
-
-#if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led0))
-static const struct gpio_dt_spec idle_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
-static bool idle_led_ready;
-
-static void client_led_init(void)
-{
-	/* Blue LED stays ON whenever no TCP client is connected. */
-	if (gpio_is_ready_dt(&idle_led) &&
-	    gpio_pin_configure_dt(&idle_led, GPIO_OUTPUT_ACTIVE) == 0) {
-		idle_led_ready = true;
-	}
-}
-
-static void client_led_set(bool connected)
-{
-	if (idle_led_ready) {
-		(void)gpio_pin_set_dt(&idle_led, connected ? 0 : 1);
-	}
-}
-#else
-static inline void client_led_init(void) {}
-static inline void client_led_set(bool connected) { ARG_UNUSED(connected); }
-#endif
-
-#if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led1))
-#define TRAFFIC_LED_HALF_PERIOD K_MSEC(50)
-
-static const struct gpio_dt_spec traffic_led = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
-static bool traffic_led_ready;
-static bool traffic_led_on;
-static atomic_t traffic_seen = ATOMIC_INIT(0);
-
-static void traffic_led_work_handler(struct k_work *work);
-static K_WORK_DELAYABLE_DEFINE(traffic_led_work, traffic_led_work_handler);
-
-static void traffic_led_work_handler(struct k_work *work)
-{
-	ARG_UNUSED(work);
-
-	if (!traffic_led_ready) {
-		return;
-	}
-
-	if (traffic_led_on) {
-		traffic_led_on = false;
-		(void)gpio_pin_set_dt(&traffic_led, 0);
-		if (atomic_get(&traffic_seen) != 0) {
-			(void)k_work_schedule(&traffic_led_work, TRAFFIC_LED_HALF_PERIOD);
-		}
-	} else if (atomic_cas(&traffic_seen, 1, 0)) {
-		traffic_led_on = true;
-		(void)gpio_pin_set_dt(&traffic_led, 1);
-		(void)k_work_schedule(&traffic_led_work, TRAFFIC_LED_HALF_PERIOD);
-	}
-}
-
-static void traffic_led_init(void)
-{
-	if (gpio_is_ready_dt(&traffic_led) &&
-	    gpio_pin_configure_dt(&traffic_led, GPIO_OUTPUT_INACTIVE) == 0) {
-		traffic_led_ready = true;
-	}
-}
-
-static void traffic_led_pulse(void)
-{
-	if (!traffic_led_ready) {
-		return;
-	}
-
-	atomic_set(&traffic_seen, 1);
-	(void)k_work_schedule(&traffic_led_work, K_NO_WAIT);
-}
-#else
-static inline void traffic_led_init(void) {}
-static inline void traffic_led_pulse(void) {}
-#endif
 
 static void uart_isr_cb(const struct device *dev, void *user_data)
 {
@@ -269,7 +191,7 @@ static void uart_to_tcp_entry(void *p1, void *p2, void *p3)
 				break;
 			}
 
-			traffic_led_pulse();
+			status_led_activity();
 		}
 
 		k_sem_give(&uart_to_tcp_done_sem);
@@ -335,7 +257,7 @@ static void handle_client_session(int client_sock)
 	atomic_set(&client_active, 1);
 	uart_irq_rx_enable(uart_dev);
 
-	client_led_set(true);
+	status_led_service_set_connected(STATUS_LED_SVC_UART, true);
 	k_sem_give(&client_connected_sem);
 
 	while (atomic_get(&session_closing) == 0) {
@@ -354,7 +276,7 @@ static void handle_client_session(int client_sock)
 			break;
 		}
 
-		traffic_led_pulse();
+		status_led_activity();
 
 		if (uart_tx_write_all(rx_buf, (size_t)n) < 0) {
 			break;
@@ -371,7 +293,7 @@ static void handle_client_session(int client_sock)
 
 	(void)zsock_close(client_sock);
 	active_client_sock = -1;
-	client_led_set(false);
+	status_led_service_set_connected(STATUS_LED_SVC_UART, false);
 
 #if defined(CONFIG_LOG)
 	long dropped = (long)atomic_get(&uart_rx_dropped);
@@ -433,9 +355,6 @@ int uart_tcp_gate_start(void)
 		LOG_ERR("Bridge UART device is not ready");
 		return -ENODEV;
 	}
-
-	client_led_init();
-	traffic_led_init();
 
 	err = uart_irq_callback_user_data_set(uart_dev, uart_isr_cb, NULL);
 	if (err < 0) {

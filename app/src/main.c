@@ -1,9 +1,15 @@
 /*
- * STM32WB55 Cortex-M4 USB CDC-NCM Ethernet + UART<->TCP Gateway (port 4501)
+ * STM32WB55 Cortex-M4 USB CDC-NCM Ethernet + UART<->TCP (4501)
+ * + Thread RCP<->TCP (4502) Gateway
  */
 
+#include "status_led.h"
 #include "uart_tcp_gate.h"
 #include "usb_net.h"
+
+#if defined(CONFIG_APP_THREAD_RCP_GATE)
+#include "thread_rcp_gate.h"
+#endif
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
@@ -14,7 +20,9 @@ int main(void)
 {
 	int err;
 
-	LOG_INF("Starting STM32WB55 USB-Ethernet UART<->TCP gateway");
+	LOG_INF("Starting STM32WB55 USB-Ethernet UART + Thread RCP gateway");
+
+	status_led_init();
 
 	err = usb_net_init();
 	if (err != 0) {
@@ -27,6 +35,13 @@ int main(void)
 		LOG_ERR("UART<->TCP gate startup failed (%d)", err);
 		return err;
 	}
+
+#if defined(CONFIG_APP_THREAD_RCP_GATE)
+	err = thread_rcp_gate_start();
+	if (err != 0) {
+		LOG_ERR("Thread RCP<->TCP gate startup failed (%d)", err);
+	}
+#endif
 
 	return 0;
 }

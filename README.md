@@ -1,10 +1,11 @@
-# STM32WB55 Cortex-M4 USB-Ethernet UART<->TCP Gateway (Zephyr RTOS)
+# STM32WB55 Cortex-M4 USB-Ethernet UART & Thread RCP Gateway (Zephyr RTOS)
 
 Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55rg`) that:
 
 - Exposes a **USB CDC-NCM** virtual Ethernet gadget over the STM32WB55 Full-Speed USB device controller (`PA11`/`PA12`).
 - Configures the USB Ethernet interface as a **DHCPv4 client** by default (`CONFIG_APP_NET_DHCPV4=y`), with optional static IPv4 fallback (`CONFIG_APP_NET_DHCPV4=n`).
 - Exposes a full-duplex, interrupt-driven **UART <-> TCP bridge on port `4501`** connected to **`USART1`** (`PB6` TX / `PB7` RX at `115200 8N1`).
+- Exposes a **Thread RCP (Spinel HDLC) <-> TCP gateway on port `4502`** talking to the STM32WB55 Cortex-M0+ coprocessor running **`stm32wb5x_Thread_RCP_fw.bin`** over IPCC/SRAM2A (the TCP equivalent of ST's `Thread_RCP` USB-UART example).
 - Builds reproducibly inside Zephyr's official Docker image (`ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0`).
 
 ## Project Layout
@@ -16,10 +17,12 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 │   │   └── nucleo_wb55rg.overlay   # USB CDC-NCM node + dedicated USART1 alias
 │   ├── src/
 │   │   ├── main.c                  # Application startup
+│   │   ├── status_led.c / .h       # Status LEDs (Green=net, Blue=services, Red=10m inactivity)
 │   │   ├── usb_net.c / .h          # USB Device Next (CDC-NCM) + DHCPv4 client
-│   │   └── uart_tcp_gate.c / .h    # Interrupt-driven USART1 <-> TCP:4501 bridge
+│   │   ├── uart_tcp_gate.c / .h    # Interrupt-driven USART1 <-> TCP:4501 bridge
+│   │   └── thread_rcp_gate.c / .h  # M0+ IPCC/SRAM2A Thread RCP <-> TCP:4502 gateway
 │   ├── CMakeLists.txt
-│   ├── Kconfig                     # Configurable port, DHCP/static IP, USB IDs, buffers
+│   ├── Kconfig                     # Configurable ports, RCP options, DHCP/static IP, USB IDs, buffers
 │   ├── overlay-rtt.conf            # Optional SEGGER RTT debug logging overlay
 │   ├── prj.conf                    # Default build configuration
 │   └── west.yml                    # Minimal Zephyr v4.5.0 manifest (cmsis_6, hal_stm32, segger)
@@ -31,6 +34,7 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 
 - Docker with access to `/var/run/docker.sock` (or pass `DOCKER="sudo docker"`).
 - Internet access on the first run to pull `ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0` and fetch Zephyr `v4.5.0` + `cmsis_6`, `hal_stm32`, and `segger`.
+- For TCP port `4502`, the STM32WB55 Cortex-M0+ wireless core must be flashed with ST's **`stm32wb5x_Thread_RCP_fw.bin`** coprocessor binary (and FUS).
 
 ## Building with Zephyr's Docker Image
 
@@ -38,7 +42,7 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 # Fetch Zephyr v4.5.0 + STM32 modules (runs automatically on first build)
 ./scripts/docker-build.sh init
 
-# Build default firmware (DHCPv4 client enabled, USART1 <-> TCP port 4501)
+# Build default firmware (DHCPv4 client, USART1 <-> TCP:4501, Thread RCP <-> TCP:4502)
 ./scripts/docker-build.sh build
 ```
 
@@ -56,7 +60,7 @@ Build outputs are generated in `build/zephyr/`:
 # Build with DHCPv4 disabled (uses static IPv4 from Kconfig)
 ./scripts/docker-build.sh build-static
 
-# Interactive Kconfig (change TCP port, DHCPv4/static IP, buffer sizes, USB VID/PID)
+# Interactive Kconfig (change TCP ports, RCP options, DHCPv4/static IP, buffer sizes, USB IDs)
 ./scripts/docker-build.sh menuconfig
 
 # Pristine rebuild
@@ -82,7 +86,15 @@ st-flash --reset write build/zephyr/zephyr.bin 0x08000000
 openocd -f board/st_nucleo_wb55.cfg -c "program build/zephyr/zephyr.elf verify reset exit"
 ```
 
-## Using the USB Gadget Network & UART<->TCP Gate
+## Status LEDs
+
+All three LEDs are OFF during normal active operation; each LED lights up to indicate a condition requiring attention:
+
+- **Green LED (`LD2` / `led1`, `PB0`)**: lit when USB Ethernet is down or no IPv4 address is assigned; turns off once link is up with an IPv4 address.
+- **Blue LED (`LD1` / `led0`, `PB5`)**: lit when any enabled gateway service (port `4501` or `4502`) does not have a connected TCP client; turns off only when all enabled services are connected.
+- **Red LED (`LD3` / `led2`, `PB1`)**: lit when no data activity has occurred on any gateway (port `4501` or `4502`, in either direction) for 10 minutes (`CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC`, default `600` s); turns off immediately on the next traffic.
+
+## Using the USB Gadget Network
 
 1. Connect the **STM32WB55 User USB** port (`CN1`) to your host (ensure jumper `JP1` is set appropriately for powering the board).
 2. On Linux, the device enumerates via `cdc_ncm` as an Ethernet interface matching `remote-mac-address` (e.g. `enx02005e005301`).
@@ -93,13 +105,41 @@ openocd -f board/st_nucleo_wb55.cfg -c "program build/zephyr/zephyr.elf verify r
    ```
    (NetworkManager starts a `dnsmasq` DHCP server on `10.42.0.1/24` and leases an IPv4 address to the STM32WB55 automatically.)
 4. Find the leased IP address (e.g. `journalctl -u NetworkManager | grep -i dhcp` or `ip neigh show dev enx02005e005301`).
-   - **Red LED (`LD3` / `led2`)**: lit when USB Ethernet is down or no IPv4 address is assigned; turns off once link is up with an IPv4 address.
-   - **Blue LED (`LD1` / `led0`)**: lit when no TCP client is connected to port `4501`; turns off while a client is connected.
-   - **Green LED (`LD2` / `led1`)**: blinks on UART <-> TCP traffic in either direction.
-5. Connect to the UART<->TCP bridge on port `4501`:
-   ```bash
-   nc <device-ip> 4501
-   # or with socat for a raw local PTY:
-   socat -d -d pty,raw,echo=0 tcp:<device-ip>:4501
-   ```
-6. Any bytes sent over TCP port `4501` are transmitted out `USART1` (`PB6`, 115200 8N1), and bytes received on `USART1` (`PB7`) are forwarded back over TCP with `TCP_NODELAY` enabled.
+
+## UART<->TCP Bridge (Port `4501`)
+
+Connect to `USART1` (`PB6` TX / `PB7` RX, `115200 8N1`) over TCP port `4501`:
+
+```bash
+nc <device-ip> 4501
+# or expose as a local PTY:
+socat -d -d pty,raw,echo=0 tcp:<device-ip>:4501,nodelay
+```
+
+## Thread RCP Coprocessor Gateway (Port `4502`)
+
+TCP port `4502` carries the raw **Spinel HDLC** byte stream to/from the STM32WB55 Cortex-M0+ Thread RCP (`stm32wb5x_Thread_RCP_fw.bin`) over IPCC channels 4/5 and SRAM2A (`0x20030000`), matching ST's `Thread_RCP` protocol:
+
+- **Host -> M0+**: splits coalesced TCP segments on Spinel HDLC closing `0x7E` frame boundaries (max 255 bytes per IPCC transfer) and waits for IPCC CH5 clearance before sending each chunk.
+- **M0+ -> Host**: buffers incoming RCP packets in a 2048-byte ring buffer (`CONFIG_APP_THREAD_RCP_RX_RING_BUF_SIZE`) with lossless IPCC ACK backpressure when full, and flushes over TCP with `TCP_NODELAY`.
+- **M0+ reset requests (`'R'`)**: handled with a CPU2-only soft reinit (`SHCI_C2_Reinit`) so USB Ethernet and port `4501` stay up, falling back to a cold MCU reboot if CPU2 reinit fails (`CONFIG_APP_THREAD_RCP_RESET_FALLBACK_REBOOT=y`).
+
+### Connecting `otbr-agent` / `ot-daemon`
+
+Expose TCP port `4502` as a local PTY with `socat`:
+
+```bash
+socat -d -d pty,link=/tmp/ttyThreadRCP,raw,echo=0 tcp:<device-ip>:4502,nodelay
+```
+
+Then point `otbr-agent` (or `ot-daemon`) at the PTY:
+
+```bash
+otbr-agent -I wpan0 "spinel+hdlc+uart:///tmp/ttyThreadRCP"
+```
+
+Or launch `socat` directly from OpenThread's `spinel+hdlc+forkpty` URI:
+
+```bash
+otbr-agent -I wpan0 "spinel+hdlc+forkpty:///usr/bin/socat?forkpty-arg=STDIO&forkpty-arg=TCP:<device-ip>:4502,nodelay"
+```

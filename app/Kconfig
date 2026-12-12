@@ -86,14 +86,73 @@ config APP_USBD_SELF_POWERED
 
 endmenu
 
+menu "Thread RCP Coprocessor Gateway"
+
+config APP_THREAD_RCP_GATE
+	bool "Enable STM32WB M0+ Thread RCP <-> TCP gateway"
+	default y
+	depends on DT_HAS_ST_STM32WB_RF_ENABLED
+	select USE_STM32_HAL_CORTEX
+	select REBOOT
+	help
+	  Bridges the STM32WB55 Cortex-M0+ Thread Radio Co-Processor firmware
+	  (stm32wb5x_Thread_RCP_fw.bin) over IPCC/SRAM2 shared memory to a
+	  TCP listening socket (Spinel HDLC byte stream).
+
+if APP_THREAD_RCP_GATE
+
+config APP_THREAD_RCP_TCP_PORT
+	int "TCP listening port for Thread RCP<->TCP bridge"
+	default 4502
+	range 1 65535
+	help
+	  TCP port on which the firmware accepts a host OpenThread Border
+	  Router / Spinel client and bridges Spinel HDLC frames bidirectionally
+	  with the M0+ Thread RCP coprocessor.
+
+config APP_THREAD_RCP_RX_RING_BUF_SIZE
+	int "Thread RCP M0+ -> TCP ring buffer size (bytes)"
+	default 2048
+	range 512 16384
+	help
+	  Ring buffer capacity for Spinel HDLC bytes received from the M0+
+	  Thread RCP waiting to be transmitted to the connected TCP client.
+
+config APP_THREAD_RCP_RESET_FALLBACK_REBOOT
+	bool "Fall back to full MCU reboot if soft M0+ reset fails"
+	default y
+	help
+	  When M0+ requests a reset ('R' command after Spinel CMD_RESET), the
+	  gateway first attempts a soft CPU2-only restart via SHCI_C2_Reinit()
+	  so USB Ethernet and port 4501 stay up. If CPU2 does not respond to
+	  soft restart, fall back to a full MCU cold reboot.
+
+endif # APP_THREAD_RCP_GATE
+
+endmenu
+
 config APP_STATUS_LED
-	bool "Drive Nucleo status LEDs for network, TCP client, and traffic state"
+	bool "Drive Nucleo status LEDs for network, service connectivity, and inactivity"
 	default y
 	depends on GPIO
 	help
-	  Drives board led2 (red) when Ethernet is down or has no IPv4 address,
-	  led0 (blue) when no TCP client is connected on port 4501, and blinks
-	  led1 (green) on UART<->TCP data traffic.
+	  Drives board led1 (green) when Ethernet is down or has no IPv4 address,
+	  led0 (blue) when any enabled gateway service (port 4501 or 4502) has no
+	  connected TCP client, and led2 (red) when no gateway data activity has
+	  occurred for the configured inactivity timeout.
+
+if APP_STATUS_LED
+
+config APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC
+	int "Gateway inactivity timeout for red LED (seconds)"
+	default 600
+	range 1 86400
+	help
+	  Duration without data activity on any gateway (UART<->TCP or
+	  Thread RCP<->TCP) before lighting the red status LED (led2).
+	  Defaults to 600 seconds (10 minutes).
+
+endif # APP_STATUS_LED
 
 endmenu
 
