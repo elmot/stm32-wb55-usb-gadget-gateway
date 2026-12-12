@@ -28,3 +28,24 @@
 	current-speed = <115200>;
 	status = "okay";
 };
+
+/* X-NUCLEO-53L1A1 shield I2C GPIO expanders (STMPE1600) for VL53L1X XSHUT */
+&arduino_i2c {
+	status = "okay";
+
+	expander1_x_nucleo_53l1a1: stmpe1600@42 {
+		compatible = "st,stmpe1600";
+		reg = <0x42>;
+		ngpios = <16>;
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+
+	expander2_x_nucleo_53l1a1: stmpe1600@43 {
+		compatible = "st,stmpe1600";
+		reg = <0x43>;
+		ngpios = <16>;
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+};

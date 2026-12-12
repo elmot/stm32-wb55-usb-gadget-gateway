@@ -49,7 +49,8 @@ void status_led_net_set_ready(bool ready) { ARG_UNUSED(ready); }
 #if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led0))
 #define REQUIRED_SERVICES_MASK \
 	(STATUS_LED_SVC_UART | \
-	 (IS_ENABLED(CONFIG_APP_THREAD_RCP_GATE) ? STATUS_LED_SVC_THREAD_RCP : 0U))
+	 (IS_ENABLED(CONFIG_APP_THREAD_RCP_GATE) ? STATUS_LED_SVC_THREAD_RCP : 0U) | \
+	 (IS_ENABLED(CONFIG_APP_TOF_TCP_GATE) ? STATUS_LED_SVC_TOF : 0U))
 
 static const struct gpio_dt_spec svc_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
 static bool svc_led_ready;

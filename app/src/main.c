@@ -11,6 +11,10 @@
 #include "thread_rcp_gate.h"
 #endif
 
+#if defined(CONFIG_APP_TOF_TCP_GATE)
+#include "tof_tcp_gate.h"
+#endif
+
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
@@ -20,7 +24,7 @@ int main(void)
 {
 	int err;
 
-	LOG_INF("Starting STM32WB55 USB-Ethernet UART + Thread RCP gateway");
+	LOG_INF("Starting STM32WB55 USB-Ethernet UART + Thread RCP + ToF gateway");
 
 	status_led_init();
 
@@ -40,6 +44,13 @@ int main(void)
 	err = thread_rcp_gate_start();
 	if (err != 0) {
 		LOG_ERR("Thread RCP<->TCP gate startup failed (%d)", err);
+	}
+#endif
+
+#if defined(CONFIG_APP_TOF_TCP_GATE)
+	err = tof_tcp_gate_start();
+	if (err != 0) {
+		LOG_ERR("VL53L1X ToF<->TCP gate startup failed (%d)", err);
 	}
 #endif
 

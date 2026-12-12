@@ -1,4 +1,4 @@
-# STM32WB55 Cortex-M4 USB-Ethernet UART & Thread RCP Gateway (Zephyr RTOS)
+# STM32WB55 Cortex-M4 USB-Ethernet UART, Thread RCP & VL53L1X Gateway (Zephyr RTOS)
 
 Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55rg`) that:
 
@@ -6,6 +6,7 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 - Configures the USB Ethernet interface as a **DHCPv4 client** by default (`CONFIG_APP_NET_DHCPV4=y`), with optional static IPv4 fallback (`CONFIG_APP_NET_DHCPV4=n`).
 - Exposes a full-duplex, interrupt-driven **UART <-> TCP bridge on port `4501`** connected to **`USART1`** (`PB6` TX / `PB7` RX at `115200 8N1`).
 - Exposes a **Thread RCP (Spinel HDLC) <-> TCP gateway on port `4502`** talking to the STM32WB55 Cortex-M0+ coprocessor running **`stm32wb5x_Thread_RCP_fw.bin`** over IPCC/SRAM2A (the TCP equivalent of ST's `Thread_RCP` USB-UART example).
+- Reads the **X-NUCLEO-53L1A1** shield's onboard **VL53L1X** Time-of-Flight ranging sensor at **4 Hz** (`CONFIG_APP_TOF_RATE_HZ`, configurable 1–20 Hz) over `I2C1` (`PB8`/`PB9`) and streams newline-delimited **JSON over TCP port `4503`**.
 - Builds reproducibly inside Zephyr's official Docker image (`ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0`).
 
 ## Project Layout
@@ -14,18 +15,19 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 .
 ├── app/
 │   ├── boards/
-│   │   └── nucleo_wb55rg.overlay   # USB CDC-NCM node + dedicated USART1 alias
+│   │   └── nucleo_wb55rg.overlay   # USB CDC-NCM, USART1 alias, X-NUCLEO-53L1A1 STMPE1600 expanders
 │   ├── src/
 │   │   ├── main.c                  # Application startup
 │   │   ├── status_led.c / .h       # Status LEDs (Green=net, Blue=services, Red=10m inactivity)
 │   │   ├── usb_net.c / .h          # USB Device Next (CDC-NCM) + DHCPv4 client
 │   │   ├── uart_tcp_gate.c / .h    # Interrupt-driven USART1 <-> TCP:4501 bridge
-│   │   └── thread_rcp_gate.c / .h  # M0+ IPCC/SRAM2A Thread RCP <-> TCP:4502 gateway
+│   │   ├── thread_rcp_gate.c / .h  # M0+ IPCC/SRAM2A Thread RCP <-> TCP:4502 gateway
+│   │   └── tof_tcp_gate.c / .h     # X-NUCLEO-53L1A1 VL53L1X -> NDJSON TCP:4503 streamer
 │   ├── CMakeLists.txt
-│   ├── Kconfig                     # Configurable ports, RCP options, DHCP/static IP, USB IDs, buffers
+│   ├── Kconfig                     # Configurable ports, RCP/ToF options, DHCP/static IP, USB IDs
 │   ├── overlay-rtt.conf            # Optional SEGGER RTT debug logging overlay
 │   ├── prj.conf                    # Default build configuration
-│   └── west.yml                    # Minimal Zephyr v4.5.0 manifest (cmsis_6, hal_stm32, segger)
+│   └── west.yml                    # Minimal Zephyr v4.5.0 manifest (cmsis_6, hal_st, hal_stm32, segger)
 ├── scripts/
 │   └── docker-build.sh             # Dockerized west init/build/menuconfig wrapper
 ```
@@ -33,16 +35,17 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 ## Prerequisites
 
 - Docker with access to `/var/run/docker.sock` (or pass `DOCKER="sudo docker"`).
-- Internet access on the first run to pull `ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0` and fetch Zephyr `v4.5.0` + `cmsis_6`, `hal_stm32`, and `segger`.
+- Internet access on the first run to pull `ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0` and fetch Zephyr `v4.5.0` + `cmsis_6`, `hal_st`, `hal_stm32`, and `segger`.
 - For TCP port `4502`, the STM32WB55 Cortex-M0+ wireless core must be flashed with ST's **`stm32wb5x_Thread_RCP_fw.bin`** coprocessor binary (and FUS).
+- For TCP port `4503`, attach an **X-NUCLEO-53L1A1** shield to the Nucleo Arduino R3 headers.
 
 ## Building with Zephyr's Docker Image
 
 ```bash
-# Fetch Zephyr v4.5.0 + STM32 modules (runs automatically on first build)
+# Fetch Zephyr v4.5.0 + STM32/ST modules (runs automatically on first build)
 ./scripts/docker-build.sh init
 
-# Build default firmware (DHCPv4 client, USART1 <-> TCP:4501, Thread RCP <-> TCP:4502)
+# Build default firmware (DHCPv4 client, UART:4501, Thread RCP:4502, VL53L1X JSON:4503)
 ./scripts/docker-build.sh build
 ```
 
@@ -60,7 +63,7 @@ Build outputs are generated in `build/zephyr/`:
 # Build with DHCPv4 disabled (uses static IPv4 from Kconfig)
 ./scripts/docker-build.sh build-static
 
-# Interactive Kconfig (change TCP ports, RCP options, DHCPv4/static IP, buffer sizes, USB IDs)
+# Interactive Kconfig (change TCP ports, RCP/ToF options, DHCPv4/static IP, buffer sizes, USB IDs)
 ./scripts/docker-build.sh menuconfig
 
 # Pristine rebuild
@@ -91,8 +94,8 @@ openocd -f board/st_nucleo_wb55.cfg -c "program build/zephyr/zephyr.elf verify r
 All three LEDs are OFF during normal active operation; each LED lights up to indicate a condition requiring attention:
 
 - **Green LED (`LD2` / `led1`, `PB0`)**: lit when USB Ethernet is down or no IPv4 address is assigned; turns off once link is up with an IPv4 address.
-- **Blue LED (`LD1` / `led0`, `PB5`)**: lit when any enabled gateway service (port `4501` or `4502`) does not have a connected TCP client; turns off only when all enabled services are connected.
-- **Red LED (`LD3` / `led2`, `PB1`)**: lit when no data activity has occurred on any gateway (port `4501` or `4502`, in either direction) for 10 minutes (`CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC`, default `600` s); turns off immediately on the next traffic.
+- **Blue LED (`LD1` / `led0`, `PB5`)**: lit when any enabled TCP service (port `4501`, `4502`, or `4503`) does not have a connected TCP client; turns off only when all enabled services are connected.
+- **Red LED (`LD3` / `led2`, `PB1`)**: lit when no data activity has occurred on the UART (`4501`) or Thread RCP (`4502`) gateways for 10 minutes (`CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC`, default `600` s); turns off immediately on the next gateway traffic.
 
 ## Using the USB Gadget Network
 
@@ -143,3 +146,31 @@ Or launch `socat` directly from OpenThread's `spinel+hdlc+forkpty` URI:
 ```bash
 otbr-agent -I wpan0 "spinel+hdlc+forkpty:///usr/bin/socat?forkpty-arg=STDIO&forkpty-arg=TCP:<device-ip>:4502,nodelay"
 ```
+
+## X-NUCLEO-53L1A1 VL53L1X JSON Stream (Port `4503`)
+
+TCP port `4503` streams newline-delimited JSON (**NDJSON**) readings from the onboard center **VL53L1X** Time-of-Flight sensor (`0x29` on `I2C1`, reset/enabled via `STMPE1600@0x42` pin `15`, with optional left/right satellite `XSHUT` pins on `STMPE1600@0x43` held low):
+
+- Runs in hardware-timed autonomous continuous mode at **`4 Hz`** (`250 ms` inter-measurement period, `50 ms` timing budget, Long distance mode — all configurable via Kconfig `CONFIG_APP_TOF_*`).
+- Starts ranging when a TCP client connects and stops ranging on disconnect to save power and VCSEL lifetime.
+
+### Reading the JSON Stream
+
+```bash
+nc <device-ip> 4503
+```
+
+Example NDJSON output (one line per reading):
+
+```json
+{"ts_ms":12450,"distance_mm":412,"status":0,"valid":true,"signal_mcps":14.28,"ambient_mcps":0.12,"spads":196}
+```
+
+Fields:
+- `ts_ms`: device uptime in milliseconds
+- `distance_mm`: measured distance in millimeters
+- `status`: VL53L1X `RangeStatus` code (`0` = valid, `1` = sigma fail, `2` = signal fail, `4` = out of bounds, `7` = wraparound fail)
+- `valid`: `true` when `status == 0`
+- `signal_mcps`: return signal rate in MCPS (megacounts per second)
+- `ambient_mcps`: ambient light rate in MCPS
+- `spads`: effective return SPAD count

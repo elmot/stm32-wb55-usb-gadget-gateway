@@ -16,6 +16,7 @@
 enum status_led_service {
 	STATUS_LED_SVC_UART = BIT(0),
 	STATUS_LED_SVC_THREAD_RCP = BIT(1),
+	STATUS_LED_SVC_TOF = BIT(2),
 };
 
 void status_led_init(void);

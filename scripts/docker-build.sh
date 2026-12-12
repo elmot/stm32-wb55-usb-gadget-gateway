@@ -56,7 +56,7 @@ run_in_container() {
 }
 
 ensure_workspace() {
-	if [[ ! -d "${ROOT_DIR}/.west" || ! -d "${ROOT_DIR}/zephyr" ]]; then
+	if [[ ! -d "${ROOT_DIR}/.west" || ! -d "${ROOT_DIR}/zephyr" || ! -d "${ROOT_DIR}/modules/hal/st" ]]; then
 		cmd_init
 	fi
 }

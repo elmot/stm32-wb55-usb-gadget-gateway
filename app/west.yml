@@ -13,5 +13,6 @@ manifest:
       import:
         name-allowlist:
           - cmsis_6
+          - hal_st
           - hal_stm32
           - segger

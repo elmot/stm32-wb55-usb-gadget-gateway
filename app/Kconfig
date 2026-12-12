@@ -131,14 +131,72 @@ endif # APP_THREAD_RCP_GATE
 
 endmenu
 
+menu "VL53L1X ToF Sensor Gateway (X-NUCLEO-53L1A1)"
+
+config APP_TOF_TCP_GATE
+	bool "Enable X-NUCLEO-53L1A1 VL53L1X -> JSON TCP streamer"
+	default y
+	depends on I2C && GPIO && ZEPHYR_HAL_ST_MODULE
+	help
+	  Reads the onboard VL53L1X Time-of-Flight sensor on the X-NUCLEO-53L1A1
+	  shield over I2C1 (using STMPE1600@0x42 pin 15 for XSHUT) and streams
+	  newline-delimited JSON measurements over a TCP port.
+
+if APP_TOF_TCP_GATE
+
+config APP_TOF_TCP_PORT
+	int "TCP listening port for VL53L1X JSON stream"
+	default 4503
+	range 1 65535
+	help
+	  TCP port on which the firmware streams newline-delimited JSON
+	  readings from the VL53L1X sensor.
+
+config APP_TOF_RATE_HZ
+	int "VL53L1X measurement & JSON streaming rate (Hz)"
+	default 4
+	range 1 20
+	help
+	  Target autonomous continuous ranging frequency in Hz (3-5 Hz
+	  recommended; default 4 Hz = 250 ms inter-measurement period).
+
+config APP_TOF_TIMING_BUDGET_MS
+	int "VL53L1X measurement timing budget (ms)"
+	default 50
+	range 30 200
+	help
+	  Integration timing budget per measurement in milliseconds. Must be
+	  greater than 26.6 ms in autonomous mode and less than 1000 / rate.
+
+config APP_TOF_DISTANCE_MODE
+	int "VL53L1X distance mode (1=Short, 2=Medium, 3=Long)"
+	default 3
+	range 1 3
+	help
+	  VL53L1X distance ranging mode:
+	  1 = Short (up to ~1.3 m, best ambient immunity)
+	  2 = Medium (up to ~2.9 m)
+	  3 = Long (up to ~4.0 m)
+
+config APP_TOF_I2C_ADDR
+	hex "VL53L1X 7-bit I2C address"
+	default 0x29
+	help
+	  Default 7-bit I2C address of the onboard VL53L1X sensor on
+	  X-NUCLEO-53L1A1 (0x29 = 8-bit 0x52).
+
+endif # APP_TOF_TCP_GATE
+
+endmenu
+
 config APP_STATUS_LED
 	bool "Drive Nucleo status LEDs for network, service connectivity, and inactivity"
 	default y
 	depends on GPIO
 	help
 	  Drives board led1 (green) when Ethernet is down or has no IPv4 address,
-	  led0 (blue) when any enabled gateway service (port 4501 or 4502) has no
-	  connected TCP client, and led2 (red) when no gateway data activity has
+	  led0 (blue) when any enabled TCP service (port 4501, 4502, or 4503) has
+	  no connected client, and led2 (red) when no gateway data activity has
 	  occurred for the configured inactivity timeout.
 
 if APP_STATUS_LED
