@@ -116,6 +116,7 @@ All three TCP services (`4501`, `4502`, `4503`) share `tcp_server.c` and follow 
 
 - **Single client per port**: each port serves one active TCP client at a time with a listen backlog of `1`; additional connection attempts wait in the backlog until the active session closes.
 - **Dead-peer detection (TCP keepalive)**: `SO_KEEPALIVE` is enabled on every accepted client socket with defaults `CONFIG_APP_TCP_KEEPALIVE_IDLE_SEC=10`, `CONFIG_APP_TCP_KEEPALIVE_INTVL_SEC=5`, and `CONFIG_APP_TCP_KEEPALIVE_CNT=3`. If the host disappears without closing the socket (USB unplug, host reboot/sleep), the stale connection is dropped after roughly `idle + intvl * cnt = 25 s`, freeing the port for reconnects.
+- **Listen retry**: if creating, binding, or listening on a port fails, setup is retried with exponential backoff (`500 ms` up to `10 s`). Only the first failure and later changes of error code are logged.
 - **Bounded teardown**: accepted sockets configure `SO_RCVTIMEO = 500 ms` and `SO_SNDTIMEO = 1 s`, and use `zsock_shutdown(..., ZSOCK_SHUT_RD)` during teardown so send/receive threads exit promptly even if the peer stops ACKing.
 - **UART buffer handling across sessions**: when a client is not connected on port `4501`, incoming UART RX bytes are discarded at the ISR; when a new client connects, both the UART RX ring buffer and any leftover unsent UART TX bytes queued from the previous session are flushed.
 - **Host -> Thread RCP drops**: on port `4502`, Spinel bytes from the host that cannot be delivered to the M0+ coprocessor (for example during an M0+ soft reset or IPCC timeout) are dropped and counted rather than tearing down the TCP session; Spinel HDLC framing resynchronizes on the next `0x7E` frame boundary, and drop totals are logged when the session closes (when `CONFIG_LOG=y`).
@@ -148,6 +149,8 @@ socat -d -d pty,raw,echo=0 tcp:<device-ip>:4501,nodelay
 ```
 
 At `460800` baud (~46 KB/s), the default 4 KB RX ring buffer (`CONFIG_APP_UART_RX_RING_BUF_SIZE=4096`) absorbs roughly `89 ms` of UART traffic if TCP transmission stalls; any overflow bytes are counted and logged at session end (when `CONFIG_LOG=y`).
+
+`USART1` runs with its 8-byte hardware FIFO enabled (`fifo-enable` in the overlay), which tolerates about `170 us` of interrupt latency. Hardware overruns (`ORE`) are cleared in the ISR and counted, and the count is logged at session end. Without that clearing, an overrun would keep the USART interrupt firing forever.
 
 ## Thread RCP Coprocessor Gateway (Port `4502`)
 
@@ -183,6 +186,8 @@ TCP port `4503` streams newline-delimited JSON (**NDJSON**) readings from the on
 
 - Runs in hardware-timed autonomous continuous mode at **`4 Hz`** (`250 ms` inter-measurement period, `50 ms` timing budget, Long distance mode — all configurable via Kconfig `CONFIG_APP_TOF_*`).
 - Starts ranging when a TCP client connects and stops ranging on disconnect to save power and VCSEL lifetime.
+- **Slow readers are disconnected**: readings are never queued. If the client stops reading and a JSON line cannot be sent within `SO_SNDTIMEO` (`1 s`), the session is closed and the port goes back to accepting connections. Clients must read the stream continuously (just reconnect if you need to pause).
+- If the sensor is missing or fails, the stream sends `{"ts_ms":...,"error":"<code>"}` lines (`sensor_unavailable`, `start_failed`, `read_timeout`, `read_failed`) and retries every 0.5–1 s, without closing the session.
 
 ### Reading the JSON Stream
 

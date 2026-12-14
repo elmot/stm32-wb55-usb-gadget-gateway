@@ -17,7 +17,11 @@ LOG_MODULE_REGISTER(tcp_server, LOG_LEVEL_INF);
 #define TCP_CLIENT_RCV_TIMEOUT_US (500 * USEC_PER_MSEC)
 #define TCP_CLIENT_SND_TIMEOUT_S  1
 
-int tcp_server_listen(uint16_t port, const char *name)
+/* Listen-socket setup retry backoff (doubles from MIN up to MAX). */
+#define TCP_LISTEN_RETRY_MIN_MS   500
+#define TCP_LISTEN_RETRY_MAX_MS   10000
+
+static int listen_socket_open(uint16_t port, const char *name, bool log_errors)
 {
 	int sock;
 	int opt = 1;
@@ -25,8 +29,12 @@ int tcp_server_listen(uint16_t port, const char *name)
 
 	sock = zsock_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
 	if (sock < 0) {
-		LOG_ERR("%s: failed to create TCP socket (%d)", name, errno);
-		return -errno;
+		int err = -errno;
+
+		if (log_errors) {
+			LOG_ERR("%s: failed to create TCP socket (%d)", name, -err);
+		}
+		return err;
 	}
 
 	(void)zsock_setsockopt(sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_REUSEADDR,
@@ -40,7 +48,9 @@ int tcp_server_listen(uint16_t port, const char *name)
 	if (zsock_bind(sock, (struct net_sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
 		int err = -errno;
 
-		LOG_ERR("%s: failed to bind TCP port %u (%d)", name, port, -err);
+		if (log_errors) {
+			LOG_ERR("%s: failed to bind TCP port %u (%d)", name, port, -err);
+		}
 		(void)zsock_close(sock);
 		return err;
 	}
@@ -48,12 +58,19 @@ int tcp_server_listen(uint16_t port, const char *name)
 	if (zsock_listen(sock, 1) < 0) {
 		int err = -errno;
 
-		LOG_ERR("%s: failed to listen on TCP port %u (%d)", name, port, -err);
+		if (log_errors) {
+			LOG_ERR("%s: failed to listen on TCP port %u (%d)", name, port, -err);
+		}
 		(void)zsock_close(sock);
 		return err;
 	}
 
 	return sock;
+}
+
+int tcp_server_listen(uint16_t port, const char *name)
+{
+	return listen_socket_open(port, name, true);
 }
 
 static void set_sockopt_int(int sock, int level, int optname, int val, const char *label)
@@ -133,12 +150,34 @@ FUNC_NORETURN void tcp_server_run(uint16_t port, const char *name,
 				  tcp_session_handler_t handler)
 {
 	int listen_sock = -1;
+	int last_err = 0;
+	uint32_t attempts = 0U;
+	int32_t retry_ms = TCP_LISTEN_RETRY_MIN_MS;
 
 	while (listen_sock < 0) {
-		listen_sock = tcp_server_listen(port, name);
-		if (listen_sock < 0) {
-			k_msleep(500);
+		/*
+		 * Log the first failure and any change of error code; repeated
+		 * identical failures are retried silently with exponential backoff.
+		 */
+		listen_sock = listen_socket_open(port, name, attempts == 0U);
+		attempts++;
+		if (listen_sock >= 0) {
+			break;
 		}
+
+		if (attempts > 1U && listen_sock != last_err) {
+			LOG_ERR("%s: TCP port %u setup still failing (%d), attempt %u",
+				name, port, listen_sock, attempts);
+		}
+		last_err = listen_sock;
+
+		k_msleep(retry_ms);
+		retry_ms = MIN(retry_ms * 2, TCP_LISTEN_RETRY_MAX_MS);
+	}
+
+	if (attempts > 1U) {
+		LOG_INF("%s: TCP port %u setup succeeded after %u attempts",
+			name, port, attempts);
 	}
 
 	LOG_INF("%s listening on port %u", name, port);

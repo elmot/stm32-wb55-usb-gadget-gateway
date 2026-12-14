@@ -26,6 +26,11 @@
 
 &usart1 {
 	current-speed = <460800>;
+	/*
+	 * 8-byte RX/TX FIFO: at 460800 baud a single-byte RDR overruns after
+	 * ~21.7 us of IRQ latency; the FIFO extends that to ~170 us.
+	 */
+	fifo-enable;
 	status = "okay";
 };
 

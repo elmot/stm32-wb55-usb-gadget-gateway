@@ -46,6 +46,7 @@ static K_SEM_DEFINE(uart_to_tcp_done_sem, 0, 1);
 static atomic_t client_active = ATOMIC_INIT(0);
 static atomic_t session_closing = ATOMIC_INIT(0);
 static atomic_t uart_rx_dropped = ATOMIC_INIT(0);
+static atomic_t uart_rx_overruns = ATOMIC_INIT(0);
 static int active_client_sock = -1;
 
 static K_THREAD_STACK_DEFINE(tcp_server_stack, TCP_SERVER_STACK_SIZE);
@@ -58,6 +59,19 @@ static void uart_isr_cb(const struct device *dev, void *user_data)
 	ARG_UNUSED(user_data);
 
 	while (true) {
+		/*
+		 * With a user callback installed, the STM32 driver does not clear
+		 * UART error flags. A latched ORE keeps the USART IRQ asserted
+		 * (RXNEIE also enables the overrun interrupt) while
+		 * uart_irq_is_pending() reports nothing, so the ISR would re-enter
+		 * forever. Clear ORE/FE/NE/PE on every pass.
+		 */
+		int uart_err = uart_err_check(dev);
+
+		if (uart_err > 0 && (uart_err & UART_ERROR_OVERRUN) != 0) {
+			atomic_inc(&uart_rx_overruns);
+		}
+
 		uart_irq_update(dev);
 		if (uart_irq_is_pending(dev) <= 0) {
 			break;
@@ -179,6 +193,7 @@ static void handle_client_session(int client_sock)
 	ring_buf_reset(&uart_rx_ring);
 	ring_buf_reset(&uart_tx_ring);
 	atomic_set(&uart_rx_dropped, 0);
+	atomic_set(&uart_rx_overruns, 0);
 	k_sem_reset(&uart_rx_sem);
 	k_sem_reset(&uart_tx_space_sem);
 	k_sem_reset(&uart_to_tcp_done_sem);
@@ -227,9 +242,13 @@ static void handle_client_session(int client_sock)
 
 #if defined(CONFIG_LOG)
 	long dropped = (long)atomic_get(&uart_rx_dropped);
+	long overruns = (long)atomic_get(&uart_rx_overruns);
 
 	if (dropped > 0L) {
 		LOG_WRN("Session ended with %ld UART RX bytes dropped", dropped);
+	}
+	if (overruns > 0L) {
+		LOG_WRN("Session ended with %ld UART RX hardware overrun(s)", overruns);
 	}
 #endif
 }

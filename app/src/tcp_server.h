@@ -44,6 +44,8 @@ int tcp_send_all(int sock, const void *buf, size_t len, const atomic_t *abort);
 /**
  * Run a blocking single-client TCP accept loop for @p handler.
  *
+ * Retries listen-socket setup with exponential backoff (500 ms .. 10 s),
+ * logging only the first failure and subsequent error-code changes.
  * Configures each accepted client socket, invokes @p handler(client_sock),
  * and closes @p client_sock when @p handler returns.
  */
