@@ -19,6 +19,7 @@
 
 #include "thread_rcp_gate.h"
 #include "status_led.h"
+#include "tcp_server.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -95,7 +96,6 @@ PLACE_IN_SECTION("MB_MEM2") ALIGN(4) static TL_CmdPacket_t ThreadCliNotBuffer;
 
 #define RCP_TCP_SERVER_STACK_SIZE 3072
 #define RCP_TO_TCP_STACK_SIZE     2560
-#define RCP_THREAD_PRIORITY       K_PRIO_PREEMPT(7)
 
 #define RCP_TCP_RX_CHUNK_SIZE     512
 #define RCP_TCP_TX_CHUNK_SIZE     256
@@ -302,6 +302,16 @@ static void log_wireless_fw_info(void)
 	}
 }
 
+static void shci_cmd_prepare(void)
+{
+	/*
+	 * Clear any late response semaphore left behind by a previously timed-out
+	 * SHCI command so it cannot be mistaken for the next command's response.
+	 */
+	k_sem_reset(&sys_cmd_rsp_sem);
+	atomic_set(&shci_timed_out, 0);
+}
+
 static int c2_boot_and_init_thread(bool first_boot)
 {
 	TL_MM_Config_t tl_mm_config;
@@ -392,6 +402,7 @@ static int c2_boot_and_init_thread(bool first_boot)
 	TL_THREAD_Init(&ThreadConfigBuffer);
 
 	/* Start Thread RCP stack on CPU2 */
+	shci_cmd_prepare();
 	status = SHCI_C2_THREAD_Init();
 	if (status != SHCI_Success) {
 		LOG_ERR("SHCI_C2_THREAD_Init failed (0x%02x)", status);
@@ -411,6 +422,7 @@ static int c2_boot_and_init_thread(bool first_boot)
 			.GeneralConfigSize = 0U,
 		},
 	};
+	shci_cmd_prepare();
 	(void)SHCI_C2_DEBUG_Init(&debug_cmd);
 
 	atomic_set(&c2_ready, 1);
@@ -431,7 +443,7 @@ static void handle_m0_reset_request(void)
 	/* ACK the 'R' notification before issuing SHCI_C2_Reinit(). */
 	TL_THREAD_SendAck();
 
-	atomic_set(&shci_timed_out, 0);
+	shci_cmd_prepare();
 	if (SHCI_C2_Reinit() == SHCI_Success && atomic_get(&shci_timed_out) == 0) {
 		int waited_ms = 0;
 
@@ -517,9 +529,13 @@ static int rcp_send_chunk_to_m0(const uint8_t *chunk, size_t len)
 	return 0;
 }
 
-static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len)
+static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len, size_t *sent)
 {
 	size_t pos = 0;
+
+	if (sent != NULL) {
+		*sent = 0U;
+	}
 
 	while (pos < len) {
 		size_t start = pos;
@@ -544,6 +560,10 @@ static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len)
 		if (err < 0) {
 			return err;
 		}
+
+		if (sent != NULL) {
+			*sent = pos;
+		}
 	}
 
 	return 0;
@@ -552,35 +572,6 @@ static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len)
 /* --------------------------------------------------------------------------
  * M0+ -> Host TCP streaming & TCP server
  * -------------------------------------------------------------------------- */
-
-static int tcp_send_all(int sock, const uint8_t *buf, size_t len)
-{
-	size_t offset = 0;
-
-	while (offset < len) {
-		if (atomic_get(&session_closing) != 0) {
-			return -EPIPE;
-		}
-
-		ssize_t sent = zsock_send(sock, buf + offset, len - offset, 0);
-
-		if (sent < 0) {
-			if (errno == EINTR || errno == EAGAIN) {
-				k_msleep(5);
-				continue;
-			}
-			return -errno;
-		}
-
-		if (sent == 0) {
-			return -ECONNRESET;
-		}
-
-		offset += (size_t)sent;
-	}
-
-	return 0;
-}
 
 static void drain_deferred_notif_into_ring(void)
 {
@@ -667,12 +658,12 @@ static void rcp_to_tcp_entry(void *p1, void *p2, void *p3)
 		drain_deferred_notif_into_ring();
 
 		int sock = active_client_sock;
-		int err = tcp_send_all(sock, tx_buf, n);
+		int err = tcp_send_all(sock, tx_buf, n, &session_closing);
 
 		if (err < 0) {
 			LOG_WRN("Thread RCP TCP send failed (%d); closing session", err);
 			atomic_set(&session_closing, 1);
-			(void)zsock_shutdown(sock, ZSOCK_SHUT_RDWR);
+			(void)zsock_shutdown(sock, ZSOCK_SHUT_RD);
 			continue;
 		}
 
@@ -680,55 +671,14 @@ static void rcp_to_tcp_entry(void *p1, void *p2, void *p3)
 	}
 }
 
-static int create_listen_socket(void)
-{
-	int sock;
-	int opt = 1;
-	struct net_sockaddr_in bind_addr;
-
-	sock = zsock_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
-	if (sock < 0) {
-		LOG_ERR("Failed to create Thread RCP TCP socket (%d)", errno);
-		return -errno;
-	}
-
-	(void)zsock_setsockopt(sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_REUSEADDR,
-			       &opt, sizeof(opt));
-
-	memset(&bind_addr, 0, sizeof(bind_addr));
-	bind_addr.sin_family = NET_AF_INET;
-	bind_addr.sin_addr.s_addr = net_htonl(NET_INADDR_ANY);
-	bind_addr.sin_port = net_htons(CONFIG_APP_THREAD_RCP_TCP_PORT);
-
-	if (zsock_bind(sock, (struct net_sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-		int err = -errno;
-
-		LOG_ERR("Failed to bind Thread RCP TCP port %d (%d)",
-			CONFIG_APP_THREAD_RCP_TCP_PORT, -err);
-		(void)zsock_close(sock);
-		return err;
-	}
-
-	if (zsock_listen(sock, 1) < 0) {
-		int err = -errno;
-
-		LOG_ERR("Failed to listen on Thread RCP TCP port %d (%d)",
-			CONFIG_APP_THREAD_RCP_TCP_PORT, -err);
-		(void)zsock_close(sock);
-		return err;
-	}
-
-	return sock;
-}
-
 static void handle_client_session(int client_sock)
 {
 	static uint8_t rx_buf[RCP_TCP_RX_CHUNK_SIZE];
-	int nodelay = 1;
+#if defined(CONFIG_LOG)
+	size_t dropped_bytes = 0U;
+	uint32_t drop_events = 0U;
+#endif
 	unsigned int key;
-
-	(void)zsock_setsockopt(client_sock, NET_IPPROTO_TCP, ZSOCK_TCP_NODELAY,
-			       &nodelay, sizeof(nodelay));
 
 	/* Reset ring buffer atomically with respect to IPCC RX ISR. */
 	key = irq_lock();
@@ -760,13 +710,21 @@ static void handle_client_session(int client_sock)
 
 		status_led_activity();
 
-		int err = rcp_send_tcp_bytes_to_m0(rx_buf, (size_t)n);
+		size_t sent = 0U;
+		int err = rcp_send_tcp_bytes_to_m0(rx_buf, (size_t)n, &sent);
 
 		if (err < 0) {
-			LOG_WRN("Failed forwarding Spinel bytes to M0+ (%d)", err);
 			if (err == -EPIPE) {
 				break;
 			}
+#if defined(CONFIG_LOG)
+			if (drop_events == 0U) {
+				LOG_WRN("Dropping host->RCP bytes (%d); HDLC will resync",
+					err);
+			}
+			drop_events++;
+			dropped_bytes += (size_t)n - sent;
+#endif
 		}
 	}
 
@@ -774,15 +732,21 @@ static void handle_client_session(int client_sock)
 	atomic_set(&client_active, 0);
 	atomic_set(&session_closing_ack_needed, 1);
 	atomic_set(&session_closing, 1);
-	(void)zsock_shutdown(client_sock, ZSOCK_SHUT_RDWR);
+	(void)zsock_shutdown(client_sock, ZSOCK_SHUT_RD);
 	k_sem_give(&rcp_rx_sem);
 
-	/* Ensure rcp_to_tcp has stopped touching client_sock before closing it. */
+	/* Ensure rcp_to_tcp has stopped touching client_sock before tcp_server closes it. */
 	k_sem_take(&rcp_to_tcp_done_sem, K_FOREVER);
 
-	(void)zsock_close(client_sock);
 	active_client_sock = -1;
 	status_led_service_set_connected(STATUS_LED_SVC_THREAD_RCP, false);
+
+#if defined(CONFIG_LOG)
+	if (dropped_bytes > 0U) {
+		LOG_WRN("Session ended with %zu host->RCP bytes dropped across %u event(s)",
+			dropped_bytes, drop_events);
+	}
+#endif
 }
 
 static void rcp_tcp_server_entry(void *p1, void *p2, void *p3)
@@ -792,7 +756,6 @@ static void rcp_tcp_server_entry(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p3);
 
 	int err;
-	int listen_sock = -1;
 
 	k_mutex_lock(&c2_mutex, K_FOREVER);
 	err = c2_boot_and_init_thread(true);
@@ -803,40 +766,8 @@ static void rcp_tcp_server_entry(void *p1, void *p2, void *p3)
 		return;
 	}
 
-	while (listen_sock < 0) {
-		listen_sock = create_listen_socket();
-		if (listen_sock < 0) {
-			k_msleep(500);
-		}
-	}
-
-	LOG_INF("Thread RCP<->TCP gate listening on port %d",
-		CONFIG_APP_THREAD_RCP_TCP_PORT);
-
-	while (true) {
-		struct net_sockaddr_in peer_addr;
-		net_socklen_t peer_len = sizeof(peer_addr);
-
-		int client_sock = zsock_accept(listen_sock,
-					       (struct net_sockaddr *)&peer_addr,
-					       &peer_len);
-		if (client_sock < 0) {
-			LOG_ERR("Thread RCP accept() failed (%d)", errno);
-			k_msleep(100);
-			continue;
-		}
-
-#if defined(CONFIG_LOG)
-		char peer_str[NET_IPV4_ADDR_LEN];
-
-		LOG_INF("Accepted Thread RCP TCP client %s:%u",
-			net_addr_ntop(NET_AF_INET, &peer_addr.sin_addr,
-				      peer_str, sizeof(peer_str)),
-			net_ntohs(peer_addr.sin_port));
-#endif
-
-		handle_client_session(client_sock);
-	}
+	tcp_server_run(CONFIG_APP_THREAD_RCP_TCP_PORT, "Thread RCP<->TCP gate",
+		       handle_client_session);
 }
 
 int thread_rcp_gate_start(void)
@@ -844,13 +775,13 @@ int thread_rcp_gate_start(void)
 	k_thread_create(&rcp_to_tcp_thread, rcp_to_tcp_stack,
 			K_THREAD_STACK_SIZEOF(rcp_to_tcp_stack),
 			rcp_to_tcp_entry, NULL, NULL, NULL,
-			RCP_THREAD_PRIORITY, 0, K_NO_WAIT);
+			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&rcp_to_tcp_thread, "rcp_to_tcp");
 
 	k_thread_create(&rcp_tcp_server_thread, rcp_tcp_server_stack,
 			K_THREAD_STACK_SIZEOF(rcp_tcp_server_stack),
 			rcp_tcp_server_entry, NULL, NULL, NULL,
-			RCP_THREAD_PRIORITY, 0, K_NO_WAIT);
+			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&rcp_tcp_server_thread, "tcp_rcp_gate");
 
 	return 0;

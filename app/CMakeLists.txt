@@ -6,6 +6,7 @@ project(stm32wb55_gateway)
 target_sources(app PRIVATE
     src/main.c
     src/status_led.c
+    src/tcp_server.c
     src/usb_net.c
     src/uart_tcp_gate.c
 )

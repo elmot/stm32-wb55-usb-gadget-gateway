@@ -10,19 +10,20 @@ config APP_TCP_PORT
 
 config APP_UART_RX_RING_BUF_SIZE
 	int "UART RX ring buffer size (bytes)"
-	default 2048
+	default 4096
 	range 256 16384
 	help
 	  Ring buffer capacity for bytes received on the UART waiting to be
-	  transmitted to the connected TCP client.
+	  transmitted to the connected TCP client. Defaults to 4096 bytes
+	  (about 89 ms at 460800 baud).
 
 config APP_UART_TX_RING_BUF_SIZE
 	int "UART TX ring buffer size (bytes)"
-	default 2048
+	default 4096
 	range 256 16384
 	help
 	  Ring buffer capacity for bytes received from the TCP client waiting
-	  to be transmitted on the UART.
+	  to be transmitted on the UART. Defaults to 4096 bytes.
 
 config APP_NET_DHCPV4
 	bool "Configure USB gadget network interface as DHCPv4 client"
@@ -206,11 +207,42 @@ config APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC
 	default 600
 	range 1 86400
 	help
-	  Duration without data activity on any gateway (UART<->TCP or
-	  Thread RCP<->TCP) before lighting the red status LED (led2).
-	  Defaults to 600 seconds (10 minutes).
+	  Duration without data activity on the UART<->TCP or Thread RCP<->TCP
+	  bridges before lighting the red status LED (led2). Continuous VL53L1X
+	  ToF streaming is intentionally excluded from activity tracking so
+	  an idle bridge is still surfaced. Defaults to 600 seconds (10 minutes).
 
 endif # APP_STATUS_LED
+
+menu "TCP session robustness"
+
+config APP_TCP_KEEPALIVE_IDLE_SEC
+	int "TCP keepalive idle time before first probe (seconds)"
+	default 10
+	range 1 7200
+	help
+	  Seconds a TCP connection must sit idle before the stack sends the
+	  first keepalive probe. A dead peer is detected after approximately
+	  idle + intvl * cnt seconds (default 25 s).
+
+config APP_TCP_KEEPALIVE_INTVL_SEC
+	int "TCP keepalive probe interval (seconds)"
+	default 5
+	range 1 600
+	help
+	  Seconds between unacknowledged TCP keepalive probes. A dead peer is
+	  detected after approximately idle + intvl * cnt seconds (default 25 s).
+
+config APP_TCP_KEEPALIVE_CNT
+	int "TCP keepalive probe count before dropping connection"
+	default 3
+	range 1 20
+	help
+	  Number of unacknowledged keepalive probes before the socket is closed.
+	  A dead peer is detected after approximately idle + intvl * cnt seconds
+	  (default 25 s).
+
+endmenu
 
 endmenu
 

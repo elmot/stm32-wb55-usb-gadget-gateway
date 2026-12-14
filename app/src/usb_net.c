@@ -22,19 +22,7 @@ LOG_MODULE_REGISTER(usb_net, LOG_LEVEL_INF);
 
 static bool iface_has_ipv4_addr(struct net_if *iface)
 {
-	struct net_if_config *cfg = net_if_get_config(iface);
-
-	if (cfg->ip.ipv4 == NULL) {
-		return false;
-	}
-
-	for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
-		if (cfg->ip.ipv4->unicast[i].ipv4.is_used) {
-			return true;
-		}
-	}
-
-	return false;
+	return net_if_ipv4_get_global_addr(iface, NET_ADDR_ANY_STATE) != NULL;
 }
 
 static void update_net_err_led(struct net_if *iface)
@@ -104,32 +92,23 @@ static void ipv4_event_handler(struct net_mgmt_event_callback *cb,
 		update_net_err_led(iface);
 
 #if defined(CONFIG_LOG)
-		struct net_if_config *cfg = net_if_get_config(iface);
+		struct net_in_addr *a = net_if_ipv4_get_global_addr(iface, NET_ADDR_ANY_STATE);
 
-		if (cfg->ip.ipv4 == NULL) {
-			return;
-		}
-
-		for (int i = 0; i < NET_IF_MAX_IPV4_ADDR; i++) {
-			struct net_if_addr_ipv4 *u = &cfg->ip.ipv4->unicast[i];
+		if (a != NULL) {
+			struct net_in_addr addr = *a;
+			struct net_in_addr mask = net_if_ipv4_get_netmask_by_addr(iface, &addr);
+			struct net_in_addr gw = net_if_ipv4_get_gw(iface);
 			char addr_buf[NET_IPV4_ADDR_LEN];
 			char mask_buf[NET_IPV4_ADDR_LEN];
 			char gw_buf[NET_IPV4_ADDR_LEN];
 
-			if (!u->ipv4.is_used) {
-				continue;
-			}
-
 			LOG_INF("IPv4 configured (%s): addr=%s mask=%s gw=%s",
-				(u->ipv4.addr_type == NET_ADDR_DHCP) ? "DHCP" : "static",
-				net_addr_ntop(NET_AF_INET,
-					      &u->ipv4.address.in_addr,
+				IS_ENABLED(CONFIG_APP_NET_DHCPV4) ? "DHCP" : "static",
+				net_addr_ntop(NET_AF_INET, &addr,
 					      addr_buf, sizeof(addr_buf)),
-				net_addr_ntop(NET_AF_INET,
-					      &u->netmask,
+				net_addr_ntop(NET_AF_INET, &mask,
 					      mask_buf, sizeof(mask_buf)),
-				net_addr_ntop(NET_AF_INET,
-					      &cfg->ip.ipv4->gw,
+				net_addr_ntop(NET_AF_INET, &gw,
 					      gw_buf, sizeof(gw_buf)));
 		}
 #endif

@@ -4,7 +4,7 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 
 - Exposes a **USB CDC-NCM** virtual Ethernet gadget over the STM32WB55 Full-Speed USB device controller (`PA11`/`PA12`).
 - Configures the USB Ethernet interface as a **DHCPv4 client** by default (`CONFIG_APP_NET_DHCPV4=y`), with optional static IPv4 fallback (`CONFIG_APP_NET_DHCPV4=n`).
-- Exposes a full-duplex, interrupt-driven **UART <-> TCP bridge on port `4501`** connected to **`USART1`** (`PB6` TX / `PB7` RX at `115200 8N1`).
+- Exposes a full-duplex, interrupt-driven **UART <-> TCP bridge on port `4501`** connected to **`USART1`** (`PB6` TX / `PB7` RX at `460800 8N1`).
 - Exposes a **Thread RCP (Spinel HDLC) <-> TCP gateway on port `4502`** talking to the STM32WB55 Cortex-M0+ coprocessor running **`stm32wb5x_Thread_RCP_fw.bin`** over IPCC/SRAM2A (the TCP equivalent of ST's `Thread_RCP` USB-UART example).
 - Reads the **X-NUCLEO-53L1A1** shield's onboard **VL53L1X** Time-of-Flight ranging sensor at **4 Hz** (`CONFIG_APP_TOF_RATE_HZ`, configurable 1–20 Hz) over `I2C1` (`PB8`/`PB9`) and streams newline-delimited **JSON over TCP port `4503`**.
 - Builds reproducibly inside Zephyr's official Docker image (`ghcr.io/zephyrproject-rtos/zephyr-build:v0.30.0`).
@@ -15,16 +15,17 @@ Zephyr RTOS (`v4.5.0`) firmware for the **STM32WB55RG Cortex-M4** (`nucleo_wb55r
 .
 ├── app/
 │   ├── boards/
-│   │   └── nucleo_wb55rg.overlay   # USB CDC-NCM, USART1 alias, X-NUCLEO-53L1A1 STMPE1600 expanders
+│   │   └── nucleo_wb55rg.overlay   # USB CDC-NCM, USART1 (460800) alias, X-NUCLEO-53L1A1 STMPE1600 expanders
 │   ├── src/
-│   │   ├── main.c                  # Application startup
-│   │   ├── status_led.c / .h       # Status LEDs (Green=net, Blue=services, Red=10m inactivity)
+│   │   ├── main.c                  # Application startup (independent service bring-up)
+│   │   ├── status_led.c / .h       # Status LEDs (Green=net, Blue=services, Red=10m bridge inactivity)
+│   │   ├── tcp_server.c / .h       # Shared TCP server: listen/accept, keepalive, timeouts
 │   │   ├── usb_net.c / .h          # USB Device Next (CDC-NCM) + DHCPv4 client
 │   │   ├── uart_tcp_gate.c / .h    # Interrupt-driven USART1 <-> TCP:4501 bridge
 │   │   ├── thread_rcp_gate.c / .h  # M0+ IPCC/SRAM2A Thread RCP <-> TCP:4502 gateway
 │   │   └── tof_tcp_gate.c / .h     # X-NUCLEO-53L1A1 VL53L1X -> NDJSON TCP:4503 streamer
 │   ├── CMakeLists.txt
-│   ├── Kconfig                     # Configurable ports, RCP/ToF options, DHCP/static IP, USB IDs
+│   ├── Kconfig                     # Configurable ports, keepalive, RCP/ToF options, DHCP/static IP, USB IDs
 │   ├── overlay-rtt.conf            # Optional SEGGER RTT debug logging overlay
 │   ├── prj.conf                    # Default build configuration
 │   └── west.yml                    # Minimal Zephyr v4.5.0 manifest (cmsis_6, hal_st, hal_stm32, segger)
@@ -63,7 +64,7 @@ Build outputs are generated in `build/zephyr/`:
 # Build with DHCPv4 disabled (uses static IPv4 from Kconfig)
 ./scripts/docker-build.sh build-static
 
-# Interactive Kconfig (change TCP ports, RCP/ToF options, DHCPv4/static IP, buffer sizes, USB IDs)
+# Interactive Kconfig (change TCP ports, keepalive, RCP/ToF options, DHCPv4/static IP, buffer sizes, USB IDs)
 ./scripts/docker-build.sh menuconfig
 
 # Pristine rebuild
@@ -95,7 +96,7 @@ All three LEDs are OFF during normal active operation; each LED lights up to ind
 
 - **Green LED (`LD2` / `led1`, `PB0`)**: lit when USB Ethernet is down or no IPv4 address is assigned; turns off once link is up with an IPv4 address.
 - **Blue LED (`LD1` / `led0`, `PB5`)**: lit when any enabled TCP service (port `4501`, `4502`, or `4503`) does not have a connected TCP client; turns off only when all enabled services are connected.
-- **Red LED (`LD3` / `led2`, `PB1`)**: lit when no data activity has occurred on the UART (`4501`) or Thread RCP (`4502`) gateways for 10 minutes (`CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC`, default `600` s); turns off immediately on the next gateway traffic.
+- **Red LED (`LD3` / `led2`, `PB1`)**: lit when no data activity has occurred on the UART (`4501`) or Thread RCP (`4502`) bridges for 10 minutes (`CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC`, default `600` s); turns off immediately on the next bridge traffic. **ToF streaming (`4503`) is intentionally excluded** so continuous sensor readings do not mask idle UART/Thread bridges.
 
 ## Using the USB Gadget Network
 
@@ -109,15 +110,44 @@ All three LEDs are OFF during normal active operation; each LED lights up to ind
    (NetworkManager starts a `dnsmasq` DHCP server on `10.42.0.1/24` and leases an IPv4 address to the STM32WB55 automatically.)
 4. Find the leased IP address (e.g. `journalctl -u NetworkManager | grep -i dhcp` or `ip neigh show dev enx02005e005301`).
 
+## TCP Session Behaviour
+
+All three TCP services (`4501`, `4502`, `4503`) share `tcp_server.c` and follow the same session lifecycle:
+
+- **Single client per port**: each port serves one active TCP client at a time with a listen backlog of `1`; additional connection attempts wait in the backlog until the active session closes.
+- **Dead-peer detection (TCP keepalive)**: `SO_KEEPALIVE` is enabled on every accepted client socket with defaults `CONFIG_APP_TCP_KEEPALIVE_IDLE_SEC=10`, `CONFIG_APP_TCP_KEEPALIVE_INTVL_SEC=5`, and `CONFIG_APP_TCP_KEEPALIVE_CNT=3`. If the host disappears without closing the socket (USB unplug, host reboot/sleep), the stale connection is dropped after roughly `idle + intvl * cnt = 25 s`, freeing the port for reconnects.
+- **Bounded teardown**: accepted sockets configure `SO_RCVTIMEO = 500 ms` and `SO_SNDTIMEO = 1 s`, and use `zsock_shutdown(..., ZSOCK_SHUT_RD)` during teardown so send/receive threads exit promptly even if the peer stops ACKing.
+- **UART buffer handling across sessions**: when a client is not connected on port `4501`, incoming UART RX bytes are discarded at the ISR; when a new client connects, both the UART RX ring buffer and any leftover unsent UART TX bytes queued from the previous session are flushed.
+- **Host -> Thread RCP drops**: on port `4502`, Spinel bytes from the host that cannot be delivered to the M0+ coprocessor (for example during an M0+ soft reset or IPCC timeout) are dropped and counted rather than tearing down the TCP session; Spinel HDLC framing resynchronizes on the next `0x7E` frame boundary, and drop totals are logged when the session closes (when `CONFIG_LOG=y`).
+
+## Startup and Fault Isolation
+
+All services (`usb_net_init`, `uart_tcp_gate_start`, `thread_rcp_gate_start`, and `tof_tcp_gate_start`) are initialized independently in `main()`. If any service fails to start, the error is logged (under `CONFIG_LOG=y`) and the remaining services continue running normally.
+
+## Thread Priorities
+
+The real-time bridge threads outrank the ToF sensor streamer so periodic I2C polling and JSON formatting cannot preempt UART or Thread RCP traffic:
+
+- **UART (`4501`) and Thread RCP (`4502`) bridge threads**: `GATE_BRIDGE_THREAD_PRIORITY` (`K_PRIO_PREEMPT(7)`).
+- **VL53L1X ToF streamer (`4503`)**: `GATE_TOF_THREAD_PRIORITY` (`K_PRIO_PREEMPT(8)`, lower priority).
+
+## Security
+
+There is **no authentication, authorization, or transport encryption** on ports `4501`, `4502`, or `4503`. Every listening socket binds to `INADDR_ANY` (`0.0.0.0`), and the device's only network interface is the point-to-point USB CDC-NCM Ethernet link to the host. Anyone able to reach the device's IP address has full access to all exposed ports—including port `4502`, which grants full control over the Thread radio coprocessor.
+
+Do not bridge, route, or NAT-forward the USB Ethernet interface onto untrusted networks. If the host forwards packets between interfaces, enforce host firewall rules restricting access to the USB interface and ports `4501`–`4503`.
+
 ## UART<->TCP Bridge (Port `4501`)
 
-Connect to `USART1` (`PB6` TX / `PB7` RX, `115200 8N1`) over TCP port `4501`:
+Connect to `USART1` (`PB6` TX / `PB7` RX, `460800 8N1`) over TCP port `4501`:
 
 ```bash
 nc <device-ip> 4501
 # or expose as a local PTY:
 socat -d -d pty,raw,echo=0 tcp:<device-ip>:4501,nodelay
 ```
+
+At `460800` baud (~46 KB/s), the default 4 KB RX ring buffer (`CONFIG_APP_UART_RX_RING_BUF_SIZE=4096`) absorbs roughly `89 ms` of UART traffic if TCP transmission stalls; any overflow bytes are counted and logged at session end (when `CONFIG_LOG=y`).
 
 ## Thread RCP Coprocessor Gateway (Port `4502`)
 

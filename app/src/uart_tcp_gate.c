@@ -4,6 +4,7 @@
 
 #include "uart_tcp_gate.h"
 #include "status_led.h"
+#include "tcp_server.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -27,7 +28,6 @@ BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(UART_GATE_NODE),
 
 #define TCP_SERVER_STACK_SIZE  3072
 #define UART_TO_TCP_STACK_SIZE 2048
-#define GATE_THREAD_PRIORITY   K_PRIO_PREEMPT(7)
 
 #define TCP_RX_CHUNK_SIZE      256
 #define TCP_TX_CHUNK_SIZE      256
@@ -132,35 +132,6 @@ static int uart_tx_write_all(const uint8_t *buf, size_t len)
 	return 0;
 }
 
-static int tcp_send_all(int sock, const uint8_t *buf, size_t len)
-{
-	size_t offset = 0;
-
-	while (offset < len) {
-		if (atomic_get(&session_closing) != 0) {
-			return -EPIPE;
-		}
-
-		ssize_t sent = zsock_send(sock, buf + offset, len - offset, 0);
-
-		if (sent < 0) {
-			if (errno == EINTR || errno == EAGAIN) {
-				k_msleep(5);
-				continue;
-			}
-			return -errno;
-		}
-
-		if (sent == 0) {
-			return -ECONNRESET;
-		}
-
-		offset += (size_t)sent;
-	}
-
-	return 0;
-}
-
 static void uart_to_tcp_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
@@ -182,12 +153,12 @@ static void uart_to_tcp_entry(void *p1, void *p2, void *p3)
 				continue;
 			}
 
-			int err = tcp_send_all(sock, tx_buf, n);
+			int err = tcp_send_all(sock, tx_buf, n, &session_closing);
 
 			if (err < 0) {
 				LOG_WRN("TCP send failed (%d); closing session", err);
 				atomic_set(&session_closing, 1);
-				(void)zsock_shutdown(sock, ZSOCK_SHUT_RDWR);
+				(void)zsock_shutdown(sock, ZSOCK_SHUT_RD);
 				break;
 			}
 
@@ -198,58 +169,18 @@ static void uart_to_tcp_entry(void *p1, void *p2, void *p3)
 	}
 }
 
-static int create_listen_socket(void)
-{
-	int sock;
-	int opt = 1;
-	struct net_sockaddr_in bind_addr;
-
-	sock = zsock_socket(NET_AF_INET, NET_SOCK_STREAM, NET_IPPROTO_TCP);
-	if (sock < 0) {
-		LOG_ERR("Failed to create TCP socket (%d)", errno);
-		return -errno;
-	}
-
-	(void)zsock_setsockopt(sock, ZSOCK_SOL_SOCKET, ZSOCK_SO_REUSEADDR,
-			       &opt, sizeof(opt));
-
-	memset(&bind_addr, 0, sizeof(bind_addr));
-	bind_addr.sin_family = NET_AF_INET;
-	bind_addr.sin_addr.s_addr = net_htonl(NET_INADDR_ANY);
-	bind_addr.sin_port = net_htons(CONFIG_APP_TCP_PORT);
-
-	if (zsock_bind(sock, (struct net_sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-		int err = -errno;
-
-		LOG_ERR("Failed to bind TCP port %d (%d)", CONFIG_APP_TCP_PORT, -err);
-		(void)zsock_close(sock);
-		return err;
-	}
-
-	if (zsock_listen(sock, 1) < 0) {
-		int err = -errno;
-
-		LOG_ERR("Failed to listen on TCP port %d (%d)", CONFIG_APP_TCP_PORT, -err);
-		(void)zsock_close(sock);
-		return err;
-	}
-
-	return sock;
-}
-
 static void handle_client_session(int client_sock)
 {
 	static uint8_t rx_buf[TCP_RX_CHUNK_SIZE];
-	int nodelay = 1;
 
-	(void)zsock_setsockopt(client_sock, NET_IPPROTO_TCP, ZSOCK_TCP_NODELAY,
-			       &nodelay, sizeof(nodelay));
-
-	/* Discard any stale RX bytes captured before this client connected. */
+	/* Discard stale RX bytes and any unsent TX bytes from a prior session. */
 	uart_irq_rx_disable(uart_dev);
+	uart_irq_tx_disable(uart_dev);
 	ring_buf_reset(&uart_rx_ring);
+	ring_buf_reset(&uart_tx_ring);
 	atomic_set(&uart_rx_dropped, 0);
 	k_sem_reset(&uart_rx_sem);
+	k_sem_reset(&uart_tx_space_sem);
 	k_sem_reset(&uart_to_tcp_done_sem);
 
 	active_client_sock = client_sock;
@@ -285,13 +216,12 @@ static void handle_client_session(int client_sock)
 
 	atomic_set(&client_active, 0);
 	atomic_set(&session_closing, 1);
-	(void)zsock_shutdown(client_sock, ZSOCK_SHUT_RDWR);
+	(void)zsock_shutdown(client_sock, ZSOCK_SHUT_RD);
 	k_sem_give(&uart_rx_sem);
 
-	/* Ensure the UART->TCP thread has exited before closing the descriptor. */
+	/* Ensure the UART->TCP thread has exited before tcp_server closes the socket. */
 	k_sem_take(&uart_to_tcp_done_sem, K_FOREVER);
 
-	(void)zsock_close(client_sock);
 	active_client_sock = -1;
 	status_led_service_set_connected(STATUS_LED_SVC_UART, false);
 
@@ -310,41 +240,7 @@ static void tcp_server_entry(void *p1, void *p2, void *p3)
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
-	int listen_sock = -1;
-
-	while (listen_sock < 0) {
-		listen_sock = create_listen_socket();
-		if (listen_sock < 0) {
-			k_msleep(500);
-		}
-	}
-
-	LOG_INF("UART<->TCP gate listening on port %d", CONFIG_APP_TCP_PORT);
-
-	while (true) {
-		struct net_sockaddr_in peer_addr;
-		net_socklen_t peer_len = sizeof(peer_addr);
-
-		int client_sock = zsock_accept(listen_sock,
-					       (struct net_sockaddr *)&peer_addr,
-					       &peer_len);
-		if (client_sock < 0) {
-			LOG_ERR("accept() failed (%d)", errno);
-			k_msleep(100);
-			continue;
-		}
-
-#if defined(CONFIG_LOG)
-		char peer_str[NET_IPV4_ADDR_LEN];
-
-		LOG_INF("Accepted TCP client %s:%u",
-			net_addr_ntop(NET_AF_INET, &peer_addr.sin_addr,
-				      peer_str, sizeof(peer_str)),
-			net_ntohs(peer_addr.sin_port));
-#endif
-
-		handle_client_session(client_sock);
-	}
+	tcp_server_run(CONFIG_APP_TCP_PORT, "UART<->TCP gate", handle_client_session);
 }
 
 int uart_tcp_gate_start(void)
@@ -368,13 +264,13 @@ int uart_tcp_gate_start(void)
 	k_thread_create(&uart_to_tcp_thread, uart_to_tcp_stack,
 			K_THREAD_STACK_SIZEOF(uart_to_tcp_stack),
 			uart_to_tcp_entry, NULL, NULL, NULL,
-			GATE_THREAD_PRIORITY, 0, K_NO_WAIT);
+			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&uart_to_tcp_thread, "uart_to_tcp");
 
 	k_thread_create(&tcp_server_thread, tcp_server_stack,
 			K_THREAD_STACK_SIZEOF(tcp_server_stack),
 			tcp_server_entry, NULL, NULL, NULL,
-			GATE_THREAD_PRIORITY, 0, K_NO_WAIT);
+			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
 	k_thread_name_set(&tcp_server_thread, "tcp_uart_gate");
 
 	return 0;

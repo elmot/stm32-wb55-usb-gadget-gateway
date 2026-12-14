@@ -1,6 +1,10 @@
 /*
- * STM32WB55 Cortex-M4 USB CDC-NCM Ethernet + UART<->TCP (4501)
- * + Thread RCP<->TCP (4502) Gateway
+ * STM32WB55 Cortex-M4 Gateway:
+ *   - USB CDC-NCM Ethernet + DHCPv4 (or static IPv4)
+ *   - USART1 <-> TCP bridge (port 4501)
+ *   - Cortex-M0+ Thread RCP <-> TCP gateway (port 4502)
+ *   - X-NUCLEO-53L1A1 VL53L1X ToF -> NDJSON TCP streamer (port 4503)
+ *   - Status LEDs (network, service connectivity, bridge inactivity)
  */
 
 #include "status_led.h"
@@ -28,16 +32,15 @@ int main(void)
 
 	status_led_init();
 
+	/* Start all services independently; failures are logged without halting peers. */
 	err = usb_net_init();
 	if (err != 0) {
 		LOG_ERR("USB network initialization failed (%d)", err);
-		return err;
 	}
 
 	err = uart_tcp_gate_start();
 	if (err != 0) {
 		LOG_ERR("UART<->TCP gate startup failed (%d)", err);
-		return err;
 	}
 
 #if defined(CONFIG_APP_THREAD_RCP_GATE)

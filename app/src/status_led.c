@@ -3,8 +3,9 @@
  *
  * - led1 (green, LD2): ON when USB Ethernet is down or has no IPv4 address.
  * - led0 (blue,  LD1): ON when any enabled gateway service has no TCP client.
- * - led2 (red,   LD3): ON when no gateway data activity has occurred for
- *   CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC seconds (default 600 s / 10 min).
+ * - led2 (red,   LD3): ON when no UART or Thread RCP bridge data activity has
+ *   occurred for CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC seconds
+ *   (default 600 s / 10 min). ToF streaming is intentionally excluded.
  */
 
 #include "status_led.h"
