@@ -1,25 +1,25 @@
 /*
- * STM32WB55 Cortex-M0+ Thread RCP (stm32wb5x_Thread_RCP_fw.bin) <-> TCP gateway
+ * STM32WB55 Cortex-M0+ Thread RCP (stm32wb5x_Thread_RCP_fw.bin) <-> USB CDC-ACM
  *
- * Bridges Spinel HDLC byte streams between TCP port CONFIG_APP_THREAD_RCP_TCP_PORT
- * (default 4502) and the STM32WB55 Cortex-M0+ Thread RCP wireless coprocessor
- * over the IPCC / SRAM2A mailbox transport layer.
+ * Bridges Spinel HDLC byte streams between USB Virtual UART 1 (ttyACM0,
+ * alias 'usb-rcp') and the STM32WB55 Cortex-M0+ Thread RCP wireless
+ * coprocessor over the IPCC / SRAM2A mailbox transport layer.
  *
  * Data paths (matching ST's STM32CubeWB Thread_RCP M4 reference):
- *   - Host TCP -> M0+: writes HDLC chunks (<= 255 B, split on 0x7E frame ends)
+ *   - Host USB -> M0+: writes HDLC chunks (<= 255 B, split on 0x7E frame ends)
  *     into ThreadCliCmdBuffer (cmdcode = 0x0) and triggers TL_CLI_SendCmd()
  *     once IPCC channel 5 is free.
- *   - M0+ -> Host TCP: receives RCP_Packet_t notifications via
+ *   - M0+ -> Host USB: receives RCP_Packet_t notifications via
  *     TL_THREAD_NotReceived() on IPCC channel 3, buffers payload into a ring
  *     buffer, ACKs via TL_THREAD_SendAck() (with lossless deferred-ACK
- *     backpressure if the ring buffer is full), and streams bytes to TCP.
+ *     backpressure if the ring buffer is full), and streams bytes to USB.
  *   - M0+ Reset ('R'): attempts soft CPU2-only restart via SHCI_C2_Reinit() so
- *     USB Ethernet and port 4501 stay up; optionally falls back to cold reboot.
+ *     USB stays up; optionally falls back to cold reboot.
  */
 
 #include "thread_rcp_gate.h"
 #include "status_led.h"
-#include "tcp_server.h"
+#include "usb_cdc.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -28,11 +28,10 @@
 
 #include <zephyr/device.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
+#include <zephyr/drivers/uart.h>
 #include <zephyr/irq.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/net/net_ip.h>
-#include <zephyr/net/socket.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/reboot.h>
 #include <zephyr/sys/ring_buffer.h>
@@ -51,6 +50,10 @@ LOG_MODULE_REGISTER(thread_rcp_gate, LOG_LEVEL_INF);
 BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(RF_NODE),
 	     "Devicetree node 'ble_rf' must be enabled for STM32WB Thread RCP");
 
+#define USB_RCP_NODE DT_ALIAS(usb_rcp)
+BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(USB_RCP_NODE),
+	     "Devicetree alias 'usb-rcp' must point to an enabled CDC-ACM UART");
+
 #define STM32_IPCC_RX_IRQ      DT_IRQ_BY_NAME(RF_NODE, rx, irq)
 #define STM32_IPCC_RX_IRQ_PRIO DT_IRQ_BY_NAME(RF_NODE, rx, priority)
 #define STM32_IPCC_TX_IRQ      DT_IRQ_BY_NAME(RF_NODE, tx, irq)
@@ -62,6 +65,7 @@ BUILD_ASSERT(STM32_IPCC_TX_IRQ == IPCC_C1_TX_IRQn,
 	     "Unexpected IRQ number for IPCC TX");
 
 static const struct stm32_pclken rf_clk_cfg[] = STM32_DT_CLOCKS(RF_NODE);
+static const struct device *const cdc_dev = DEVICE_DT_GET(USB_RCP_NODE);
 
 /*
  * M0+ <-> M4 RCP notification payload layout (from STM32CubeWB
@@ -94,23 +98,23 @@ PLACE_IN_SECTION("MB_MEM2") ALIGN(4) static uint8_t
 PLACE_IN_SECTION("MB_MEM2") ALIGN(4) static TL_CmdPacket_t ThreadCliCmdBuffer;
 PLACE_IN_SECTION("MB_MEM2") ALIGN(4) static TL_CmdPacket_t ThreadCliNotBuffer;
 
-#define RCP_TCP_SERVER_STACK_SIZE 3072
-#define RCP_TO_TCP_STACK_SIZE     2560
+#define RCP_WORKER_STACK_SIZE   2560
+#define RCP_USB_RX_CHUNK_SIZE   64
+#define RCP_M0_TX_CHUNK_SIZE    512
 
-#define RCP_TCP_RX_CHUNK_SIZE     512
-#define RCP_TCP_TX_CHUNK_SIZE     256
+#define C2_READY_TIMEOUT_MS     1500
+#define C2_SHCI_CMD_TIMEOUT_MS  2000
+#define C2_CLI_TX_TIMEOUT_MS    500
+#define C2_DEEPSLEEP_TIMEOUT_MS 500
 
-#define C2_READY_TIMEOUT_MS       1500
-#define C2_SHCI_CMD_TIMEOUT_MS    2000
-#define C2_CLI_TX_TIMEOUT_MS      500
-#define C2_DEEPSLEEP_TIMEOUT_MS   500
-
+/* M0+ -> Host USB ring buffer */
 RING_BUF_DECLARE(rcp_rx_ring, CONFIG_APP_THREAD_RCP_RX_RING_BUF_SIZE);
+/* Host USB -> M0+ ring buffer */
+RING_BUF_DECLARE(rcp_tx_ring, CONFIG_APP_THREAD_RCP_TX_RING_BUF_SIZE);
 
 static K_SEM_DEFINE(c2_ready_sem, 0, 1);
 static K_SEM_DEFINE(sys_cmd_rsp_sem, 0, 1);
-static K_SEM_DEFINE(rcp_rx_sem, 0, 1);
-static K_SEM_DEFINE(rcp_to_tcp_done_sem, 0, 1);
+static K_SEM_DEFINE(rcp_worker_sem, 0, 1);
 static K_MUTEX_DEFINE(c2_mutex);
 
 static atomic_t c2_ready = ATOMIC_INIT(0);
@@ -119,17 +123,13 @@ static atomic_t shci_timed_out = ATOMIC_INIT(0);
 static atomic_t m0_reset_requested = ATOMIC_INIT(0);
 
 static atomic_t client_active = ATOMIC_INIT(0);
-static atomic_t session_closing = ATOMIC_INIT(0);
-static atomic_t session_closing_ack_needed = ATOMIC_INIT(0);
 static atomic_t notif_deferred = ATOMIC_INIT(0);
+static atomic_t host_rx_dropped = ATOMIC_INIT(0);
 
 static TL_EvtPacket_t *volatile deferred_notif_pkt;
-static int active_client_sock = -1;
 
-static K_THREAD_STACK_DEFINE(rcp_tcp_server_stack, RCP_TCP_SERVER_STACK_SIZE);
-static K_THREAD_STACK_DEFINE(rcp_to_tcp_stack, RCP_TO_TCP_STACK_SIZE);
-static struct k_thread rcp_tcp_server_thread;
-static struct k_thread rcp_to_tcp_thread;
+static K_THREAD_STACK_DEFINE(rcp_worker_stack, RCP_WORKER_STACK_SIZE);
+static struct k_thread rcp_worker_thread;
 
 /* --------------------------------------------------------------------------
  * ST WPAN SHCI / TL callbacks
@@ -233,7 +233,7 @@ void TL_THREAD_NotReceived(TL_EvtPacket_t *Notbuffer)
 	 */
 	if (len == 1U && pkt->RCP_packetPayload[0] == (uint8_t)'R') {
 		atomic_set(&m0_reset_requested, 1);
-		k_sem_give(&rcp_rx_sem);
+		k_sem_give(&rcp_worker_sem);
 		return;
 	}
 
@@ -242,7 +242,7 @@ void TL_THREAD_NotReceived(TL_EvtPacket_t *Notbuffer)
 		return;
 	}
 
-	if (atomic_get(&client_active) == 0 || atomic_get(&session_closing) != 0) {
+	if (atomic_get(&client_active) == 0) {
 		/* Always ACK while disconnected so M0+ never blocks on IPCC CH3. */
 		TL_THREAD_SendAck();
 		return;
@@ -251,15 +251,16 @@ void TL_THREAD_NotReceived(TL_EvtPacket_t *Notbuffer)
 	if (ring_buf_space_get(&rcp_rx_ring) >= len) {
 		(void)ring_buf_put(&rcp_rx_ring, pkt->RCP_packetPayload, len);
 		TL_THREAD_SendAck();
-		k_sem_give(&rcp_rx_sem);
+		uart_irq_tx_enable(cdc_dev);
 	} else {
 		/*
 		 * IPCC CH3 RX is masked until TL_THREAD_SendAck(), so Notbuffer
-		 * stays owned by M4 until rcp_to_tcp drains space and ACKs.
+		 * stays owned by M4 until USB drains space and worker ACKs.
 		 */
 		deferred_notif_pkt = Notbuffer;
 		atomic_set(&notif_deferred, 1);
-		k_sem_give(&rcp_rx_sem);
+		uart_irq_tx_enable(cdc_dev);
+		k_sem_give(&rcp_worker_sem);
 	}
 }
 
@@ -304,10 +305,6 @@ static void log_wireless_fw_info(void)
 
 static void shci_cmd_prepare(void)
 {
-	/*
-	 * Clear any late response semaphore left behind by a previously timed-out
-	 * SHCI command so it cannot be mistaken for the next command's response.
-	 */
 	k_sem_reset(&sys_cmd_rsp_sem);
 	atomic_set(&shci_timed_out, 0);
 }
@@ -464,7 +461,7 @@ static void handle_m0_reset_request(void)
 	k_mutex_unlock(&c2_mutex);
 
 	if (err == 0) {
-		LOG_INF("M0+ Thread RCP soft-restarted (USB/TCP preserved)");
+		LOG_INF("M0+ Thread RCP soft-restarted (USB preserved)");
 		return;
 	}
 
@@ -478,7 +475,7 @@ static void handle_m0_reset_request(void)
 }
 
 /* --------------------------------------------------------------------------
- * Host TCP -> M0+ Spinel HDLC transfer
+ * Host USB -> M0+ Spinel HDLC transfer
  * -------------------------------------------------------------------------- */
 
 static int rcp_send_chunk_to_m0(const uint8_t *chunk, size_t len)
@@ -499,7 +496,7 @@ static int rcp_send_chunk_to_m0(const uint8_t *chunk, size_t len)
 
 	deadline = k_uptime_get() + C2_CLI_TX_TIMEOUT_MS;
 	while (LL_C1_IPCC_IsActiveFlag_CHx(IPCC, HW_IPCC_THREAD_CLI_CMD_CHANNEL) != 0U) {
-		if (atomic_get(&session_closing) != 0) {
+		if (atomic_get(&client_active) == 0) {
 			k_mutex_unlock(&c2_mutex);
 			return -EPIPE;
 		}
@@ -529,13 +526,9 @@ static int rcp_send_chunk_to_m0(const uint8_t *chunk, size_t len)
 	return 0;
 }
 
-static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len, size_t *sent)
+static int rcp_send_bytes_to_m0(const uint8_t *buf, size_t len)
 {
 	size_t pos = 0;
-
-	if (sent != NULL) {
-		*sent = 0U;
-	}
 
 	while (pos < len) {
 		size_t start = pos;
@@ -543,7 +536,7 @@ static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len, size_t *sent
 
 		/*
 		 * Split on closing HDLC flag (0x7E) when multiple frames arrive
-		 * coalesced in a single TCP segment, and cap each IPCC transfer
+		 * coalesced in a single USB transfer, and cap each IPCC transfer
 		 * at RCP_CLI_MAX_CHUNK_SIZE (255 bytes).
 		 */
 		while (pos < len && chunk_len < RCP_CLI_MAX_CHUNK_SIZE) {
@@ -560,17 +553,13 @@ static int rcp_send_tcp_bytes_to_m0(const uint8_t *buf, size_t len, size_t *sent
 		if (err < 0) {
 			return err;
 		}
-
-		if (sent != NULL) {
-			*sent = pos;
-		}
 	}
 
 	return 0;
 }
 
 /* --------------------------------------------------------------------------
- * M0+ -> Host TCP streaming & TCP server
+ * USB CDC-ACM Virtual UART 1 callbacks & worker thread
  * -------------------------------------------------------------------------- */
 
 static void drain_deferred_notif_into_ring(void)
@@ -607,32 +596,129 @@ static void drain_deferred_notif_into_ring(void)
 		deferred_notif_pkt = NULL;
 		atomic_set(&notif_deferred, 0);
 		TL_THREAD_SendAck();
+		uart_irq_tx_enable(cdc_dev);
 	}
 }
 
-static void rcp_to_tcp_entry(void *p1, void *p2, void *p3)
+static void cdc_rcp_isr_cb(const struct device *dev, void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	while (true) {
+		uart_irq_update(dev);
+		if (uart_irq_is_pending(dev) <= 0) {
+			break;
+		}
+
+		if (uart_irq_rx_ready(dev) > 0) {
+			uint8_t chunk[RCP_USB_RX_CHUNK_SIZE];
+			bool active = (atomic_get(&client_active) != 0);
+			bool pushed = false;
+			int rd;
+
+			while ((rd = uart_fifo_read(dev, chunk, sizeof(chunk))) > 0) {
+				if (!active) {
+					continue;
+				}
+
+				uint32_t written = ring_buf_put(&rcp_tx_ring, chunk, (uint32_t)rd);
+
+				if (written > 0U) {
+					pushed = true;
+				}
+				if (written < (uint32_t)rd) {
+					atomic_add(&host_rx_dropped,
+						   (atomic_val_t)(rd - (int)written));
+				}
+			}
+
+			if (pushed) {
+				k_sem_give(&rcp_worker_sem);
+			}
+		}
+
+		if (uart_irq_tx_ready(dev) > 0) {
+			if (atomic_get(&client_active) == 0) {
+				uart_irq_tx_disable(dev);
+				continue;
+			}
+
+			uint8_t *data;
+			uint32_t avail = ring_buf_get_ptr(&rcp_rx_ring, &data, 0U);
+
+			if (avail == 0U) {
+				uart_irq_tx_disable(dev);
+			} else {
+				uint32_t to_send = MIN(avail, 256U);
+				int sent = uart_fifo_fill(dev, data, (int)to_send);
+
+				if (sent > 0) {
+					ring_buf_consume(&rcp_rx_ring, (uint32_t)sent);
+					status_led_uart1_activity();
+					if (atomic_get(&notif_deferred) != 0) {
+						k_sem_give(&rcp_worker_sem);
+					}
+				} else {
+					break;
+				}
+			}
+		}
+	}
+}
+
+static void on_rcp_conn_change(bool connected)
+{
+	if (connected) {
+		unsigned int key;
+
+		uart_irq_tx_disable(cdc_dev);
+		key = irq_lock();
+		ring_buf_reset(&rcp_rx_ring);
+		ring_buf_reset(&rcp_tx_ring);
+		atomic_set(&host_rx_dropped, 0);
+		atomic_set(&client_active, 1);
+		irq_unlock(key);
+
+		uart_irq_rx_enable(cdc_dev);
+		status_led_uart1_set_connected(true);
+		k_sem_give(&rcp_worker_sem);
+	} else {
+		atomic_set(&client_active, 0);
+		uart_irq_tx_disable(cdc_dev);
+		status_led_uart1_set_connected(false);
+		k_sem_give(&rcp_worker_sem);
+
+#if defined(CONFIG_LOG)
+		long dropped = (long)atomic_get(&host_rx_dropped);
+
+		if (dropped > 0L) {
+			LOG_WRN("Thread RCP session ended with %ld host->M0+ bytes dropped",
+				dropped);
+		}
+#endif
+	}
+}
+
+static void rcp_worker_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
 
-	static uint8_t tx_buf[RCP_TCP_TX_CHUNK_SIZE];
+	static uint8_t tx_buf[RCP_M0_TX_CHUNK_SIZE];
+	int err;
+
+	k_mutex_lock(&c2_mutex, K_FOREVER);
+	err = c2_boot_and_init_thread(true);
+	k_mutex_unlock(&c2_mutex);
+	if (err != 0) {
+		LOG_ERR("Thread RCP coprocessor startup failed (%d)", err);
+		return;
+	}
 
 	while (true) {
 		if (atomic_cas(&m0_reset_requested, 1, 0)) {
 			handle_m0_reset_request();
-			continue;
-		}
-
-		if (atomic_get(&session_closing) != 0) {
-			if (atomic_cas(&notif_deferred, 1, 0)) {
-				deferred_notif_pkt = NULL;
-				TL_THREAD_SendAck();
-			}
-			if (atomic_cas(&session_closing_ack_needed, 1, 0)) {
-				k_sem_give(&rcp_to_tcp_done_sem);
-			}
-			(void)k_sem_take(&rcp_rx_sem, K_MSEC(100));
 			continue;
 		}
 
@@ -641,148 +727,53 @@ static void rcp_to_tcp_entry(void *p1, void *p2, void *p3)
 				deferred_notif_pkt = NULL;
 				TL_THREAD_SendAck();
 			}
-			(void)k_sem_take(&rcp_rx_sem, K_MSEC(100));
+			(void)k_sem_take(&rcp_worker_sem, K_MSEC(100));
 			continue;
 		}
 
 		drain_deferred_notif_into_ring();
 
-		uint32_t n = ring_buf_get(&rcp_rx_ring, tx_buf, sizeof(tx_buf));
+		uint32_t n = ring_buf_get(&rcp_tx_ring, tx_buf, sizeof(tx_buf));
 
 		if (n == 0U) {
-			(void)k_sem_take(&rcp_rx_sem, K_MSEC(100));
+			(void)k_sem_take(&rcp_worker_sem, K_MSEC(100));
 			continue;
 		}
 
-		/* Re-check deferred notification immediately after freeing ring space. */
-		drain_deferred_notif_into_ring();
+		status_led_uart1_activity();
 
-		int sock = active_client_sock;
-		int err = tcp_send_all(sock, tx_buf, n, &session_closing);
-
-		if (err < 0) {
-			LOG_WRN("Thread RCP TCP send failed (%d); closing session", err);
-			atomic_set(&session_closing, 1);
-			(void)zsock_shutdown(sock, ZSOCK_SHUT_RD);
-			continue;
-		}
-
-		status_led_activity();
-	}
-}
-
-static void handle_client_session(int client_sock)
-{
-	static uint8_t rx_buf[RCP_TCP_RX_CHUNK_SIZE];
-#if defined(CONFIG_LOG)
-	size_t dropped_bytes = 0U;
-	uint32_t drop_events = 0U;
-#endif
-	unsigned int key;
-
-	/* Reset ring buffer atomically with respect to IPCC RX ISR. */
-	key = irq_lock();
-	ring_buf_reset(&rcp_rx_ring);
-	active_client_sock = client_sock;
-	atomic_set(&session_closing_ack_needed, 0);
-	atomic_set(&session_closing, 0);
-	atomic_set(&client_active, 1);
-	irq_unlock(key);
-
-	status_led_service_set_connected(STATUS_LED_SVC_THREAD_RCP, true);
-	k_sem_give(&rcp_rx_sem);
-
-	while (atomic_get(&session_closing) == 0) {
-		ssize_t n = zsock_recv(client_sock, rx_buf, sizeof(rx_buf), 0);
-
-		if (n == 0) {
-			LOG_INF("Thread RCP TCP client disconnected");
-			break;
-		}
-
-		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN) {
-				continue;
-			}
-			LOG_WRN("Thread RCP TCP recv error (%d)", errno);
-			break;
-		}
-
-		status_led_activity();
-
-		size_t sent = 0U;
-		int err = rcp_send_tcp_bytes_to_m0(rx_buf, (size_t)n, &sent);
-
-		if (err < 0) {
-			if (err == -EPIPE) {
-				break;
-			}
-#if defined(CONFIG_LOG)
-			if (drop_events == 0U) {
-				LOG_WRN("Dropping host->RCP bytes (%d); HDLC will resync",
-					err);
-			}
-			drop_events++;
-			dropped_bytes += (size_t)n - sent;
-#endif
+		err = rcp_send_bytes_to_m0(tx_buf, n);
+		if (err < 0 && err != -EPIPE) {
+			LOG_WRN("Dropping host->RCP bytes (%d); HDLC will resync", err);
 		}
 	}
-
-	k_sem_reset(&rcp_to_tcp_done_sem);
-	atomic_set(&client_active, 0);
-	atomic_set(&session_closing_ack_needed, 1);
-	atomic_set(&session_closing, 1);
-	(void)zsock_shutdown(client_sock, ZSOCK_SHUT_RD);
-	k_sem_give(&rcp_rx_sem);
-
-	/* Ensure rcp_to_tcp has stopped touching client_sock before tcp_server closes it. */
-	k_sem_take(&rcp_to_tcp_done_sem, K_FOREVER);
-
-	active_client_sock = -1;
-	status_led_service_set_connected(STATUS_LED_SVC_THREAD_RCP, false);
-
-#if defined(CONFIG_LOG)
-	if (dropped_bytes > 0U) {
-		LOG_WRN("Session ended with %zu host->RCP bytes dropped across %u event(s)",
-			dropped_bytes, drop_events);
-	}
-#endif
-}
-
-static void rcp_tcp_server_entry(void *p1, void *p2, void *p3)
-{
-	ARG_UNUSED(p1);
-	ARG_UNUSED(p2);
-	ARG_UNUSED(p3);
-
-	int err;
-
-	k_mutex_lock(&c2_mutex, K_FOREVER);
-	err = c2_boot_and_init_thread(true);
-	k_mutex_unlock(&c2_mutex);
-	if (err != 0) {
-		LOG_ERR("Thread RCP coprocessor startup failed (%d); port %d disabled",
-			err, CONFIG_APP_THREAD_RCP_TCP_PORT);
-		return;
-	}
-
-	tcp_server_run(CONFIG_APP_THREAD_RCP_TCP_PORT, "Thread RCP<->TCP gate",
-		       handle_client_session);
 }
 
 int thread_rcp_gate_start(void)
 {
-	k_thread_create(&rcp_to_tcp_thread, rcp_to_tcp_stack,
-			K_THREAD_STACK_SIZEOF(rcp_to_tcp_stack),
-			rcp_to_tcp_entry, NULL, NULL, NULL,
-			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&rcp_to_tcp_thread, "rcp_to_tcp");
+	int err;
 
-	k_thread_create(&rcp_tcp_server_thread, rcp_tcp_server_stack,
-			K_THREAD_STACK_SIZEOF(rcp_tcp_server_stack),
-			rcp_tcp_server_entry, NULL, NULL, NULL,
+	if (!device_is_ready(cdc_dev)) {
+		LOG_ERR("Virtual UART 1 (Thread RCP CDC-ACM) is not ready");
+		return -ENODEV;
+	}
+
+	err = uart_irq_callback_user_data_set(cdc_dev, cdc_rcp_isr_cb, NULL);
+	if (err < 0) {
+		LOG_ERR("Failed to register Thread RCP CDC-ACM callback (%d)", err);
+		return err;
+	}
+
+	uart_irq_tx_disable(cdc_dev);
+	uart_irq_rx_enable(cdc_dev);
+
+	usb_cdc_register_port(USB_CDC_PORT_RCP, cdc_dev, on_rcp_conn_change, NULL);
+
+	k_thread_create(&rcp_worker_thread, rcp_worker_stack,
+			K_THREAD_STACK_SIZEOF(rcp_worker_stack),
+			rcp_worker_entry, NULL, NULL, NULL,
 			GATE_BRIDGE_THREAD_PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&rcp_tcp_server_thread, "tcp_rcp_gate");
+	k_thread_name_set(&rcp_worker_thread, "rcp_worker");
 
 	return 0;
 }

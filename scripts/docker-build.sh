@@ -93,14 +93,6 @@ cmd_build_rtt() {
 		-DEXTRA_CONF_FILE=overlay-rtt.conf "$@"
 }
 
-cmd_build_static() {
-	check_docker
-	ensure_workspace
-	echo "Building firmware with static IPv4 (DHCPv4 disabled) for board=${BOARD}..."
-	run_in_container west build -p auto -b "${BOARD}" -d "${BUILD_DIR}" app -- \
-		-DCONFIG_APP_NET_DHCPV4=n "$@"
-}
-
 cmd_menuconfig() {
 	check_docker
 	ensure_workspace
@@ -126,9 +118,8 @@ Usage: $0 <command> [args...]
 
 Commands:
   init                 Initialize west workspace and fetch Zephyr v4.5.0 + STM32 modules
-  build [west args]    Build firmware (default: DHCPv4 client, USART1 <-> TCP:4501)
+  build [west args]    Build firmware (3x USB CDC-ACM: Thread RCP, USART1 bridge, VL53L1X ToF)
   build-rtt [args]     Build firmware with SEGGER RTT debug logging enabled
-  build-static [args]  Build firmware with DHCPv4 disabled (static IPv4 fallback)
   menuconfig           Run interactive Kconfig menuconfig inside Docker
   clean                Remove build directory (${BUILD_DIR})
   shell                Open an interactive shell inside the Zephyr Docker image
@@ -153,10 +144,6 @@ case "${1:-build}" in
 	build-rtt)
 		shift || true
 		cmd_build_rtt "$@"
-		;;
-	build-static)
-		shift || true
-		cmd_build_static "$@"
 		;;
 	menuconfig)
 		shift || true

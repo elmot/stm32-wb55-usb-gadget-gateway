@@ -1,55 +1,21 @@
-menu "STM32WB55 USB-Ethernet UART-TCP Gateway"
-
-config APP_TCP_PORT
-	int "TCP listening port for UART<->TCP bridge"
-	default 4501
-	range 1 65535
-	help
-	  TCP port on which the firmware accepts a client connection and
-	  bridges raw bytes bidirectionally with the configured UART.
+menu "STM32WB55 Multi-CDC-ACM USB Gateway"
 
 config APP_UART_RX_RING_BUF_SIZE
-	int "UART RX ring buffer size (bytes)"
+	int "Physical USART1 RX -> USB ring buffer size (bytes)"
 	default 4096
 	range 256 16384
 	help
-	  Ring buffer capacity for bytes received on the UART waiting to be
-	  transmitted to the connected TCP client. Defaults to 4096 bytes
-	  (about 89 ms at 460800 baud).
+	  Ring buffer capacity for bytes received on physical USART1 waiting to
+	  be transmitted to the USB host over Virtual UART 2 (ttyACM1). Defaults
+	  to 4096 bytes (about 355 ms at 115200 baud, ~89 ms at 460800 baud).
 
 config APP_UART_TX_RING_BUF_SIZE
-	int "UART TX ring buffer size (bytes)"
+	int "USB -> physical USART1 TX ring buffer size (bytes)"
 	default 4096
 	range 256 16384
 	help
-	  Ring buffer capacity for bytes received from the TCP client waiting
-	  to be transmitted on the UART. Defaults to 4096 bytes.
-
-config APP_NET_DHCPV4
-	bool "Configure USB gadget network interface as DHCPv4 client"
-	default y
-	depends on NET_DHCPV4
-	help
-	  When enabled, the firmware starts Zephyr's DHCPv4 client on the USB
-	  CDC-NCM Ethernet interface to obtain an IPv4 address, netmask, and
-	  gateway automatically from the USB host. Disable this option to use
-	  the static IPv4 settings below instead.
-
-if !APP_NET_DHCPV4
-
-config APP_NET_STATIC_IPV4_ADDR
-	string "Static IPv4 address"
-	default "192.0.2.1"
-
-config APP_NET_STATIC_IPV4_NETMASK
-	string "Static IPv4 netmask"
-	default "255.255.255.0"
-
-config APP_NET_STATIC_IPV4_GW
-	string "Static IPv4 gateway"
-	default "192.0.2.2"
-
-endif # !APP_NET_DHCPV4
+	  Ring buffer capacity for bytes received from the USB host over Virtual
+	  UART 2 (ttyACM1) waiting to be transmitted on physical USART1.
 
 menu "USB Device Identity"
 
@@ -57,14 +23,14 @@ config APP_USBD_VID
 	hex "USB Vendor ID"
 	default 0x2fe3
 	help
-	  USB Vendor ID exposed by the USB CDC-NCM gadget. Defaults to the
-	  Zephyr test VID; replace with your own VID for production builds.
+	  USB Vendor ID exposed by the composite USB CDC-ACM device. Defaults to
+	  the Zephyr test VID; replace with your own VID for production builds.
 
 config APP_USBD_PID
 	hex "USB Product ID"
 	default 0x4501
 	help
-	  USB Product ID exposed by the USB CDC-NCM gadget.
+	  USB Product ID exposed by the composite USB CDC-ACM device.
 
 config APP_USBD_MANUFACTURER
 	string "USB Manufacturer string"
@@ -72,7 +38,7 @@ config APP_USBD_MANUFACTURER
 
 config APP_USBD_PRODUCT
 	string "USB Product string"
-	default "STM32WB55 USB-ETH UART Gate"
+	default "STM32WB55 3xCDC-ACM Gate"
 
 config APP_USBD_MAX_POWER
 	int "USB bMaxPower (in 2 mA units)"
@@ -87,37 +53,36 @@ config APP_USBD_SELF_POWERED
 
 endmenu
 
-menu "Thread RCP Coprocessor Gateway"
+menu "Thread RCP Coprocessor Gateway (Virtual UART 1)"
 
 config APP_THREAD_RCP_GATE
-	bool "Enable STM32WB M0+ Thread RCP <-> TCP gateway"
+	bool "Enable STM32WB M0+ Thread RCP <-> USB CDC-ACM gateway"
 	default y
 	depends on DT_HAS_ST_STM32WB_RF_ENABLED
 	select USE_STM32_HAL_CORTEX
 	select REBOOT
 	help
 	  Bridges the STM32WB55 Cortex-M0+ Thread Radio Co-Processor firmware
-	  (stm32wb5x_Thread_RCP_fw.bin) over IPCC/SRAM2 shared memory to a
-	  TCP listening socket (Spinel HDLC byte stream).
+	  (stm32wb5x_Thread_RCP_fw.bin) over IPCC/SRAM2 shared memory to USB
+	  Virtual UART 1 (ttyACM0, Spinel HDLC byte stream).
 
 if APP_THREAD_RCP_GATE
 
-config APP_THREAD_RCP_TCP_PORT
-	int "TCP listening port for Thread RCP<->TCP bridge"
-	default 4502
-	range 1 65535
-	help
-	  TCP port on which the firmware accepts a host OpenThread Border
-	  Router / Spinel client and bridges Spinel HDLC frames bidirectionally
-	  with the M0+ Thread RCP coprocessor.
-
 config APP_THREAD_RCP_RX_RING_BUF_SIZE
-	int "Thread RCP M0+ -> TCP ring buffer size (bytes)"
+	int "Thread RCP M0+ -> USB ring buffer size (bytes)"
 	default 2048
 	range 512 16384
 	help
 	  Ring buffer capacity for Spinel HDLC bytes received from the M0+
-	  Thread RCP waiting to be transmitted to the connected TCP client.
+	  Thread RCP waiting to be transmitted to the USB host.
+
+config APP_THREAD_RCP_TX_RING_BUF_SIZE
+	int "Thread RCP USB -> M0+ ring buffer size (bytes)"
+	default 2048
+	range 512 16384
+	help
+	  Ring buffer capacity for Spinel HDLC bytes received from the USB host
+	  waiting to be sent to the M0+ Thread RCP over IPCC.
 
 config APP_THREAD_RCP_RESET_FALLBACK_REBOOT
 	bool "Fall back to full MCU reboot if soft M0+ reset fails"
@@ -125,33 +90,25 @@ config APP_THREAD_RCP_RESET_FALLBACK_REBOOT
 	help
 	  When M0+ requests a reset ('R' command after Spinel CMD_RESET), the
 	  gateway first attempts a soft CPU2-only restart via SHCI_C2_Reinit()
-	  so USB Ethernet and port 4501 stay up. If CPU2 does not respond to
-	  soft restart, fall back to a full MCU cold reboot.
+	  so USB stays up. If CPU2 does not respond to soft restart, fall back
+	  to a full MCU cold reboot.
 
 endif # APP_THREAD_RCP_GATE
 
 endmenu
 
-menu "VL53L1X ToF Sensor Gateway (X-NUCLEO-53L1A1)"
+menu "VL53L1X ToF Sensor Gateway (Virtual UART 3)"
 
-config APP_TOF_TCP_GATE
-	bool "Enable X-NUCLEO-53L1A1 VL53L1X -> JSON TCP streamer"
+config APP_TOF_GATE
+	bool "Enable X-NUCLEO-53L1A1 VL53L1X -> JSON USB CDC-ACM streamer"
 	default y
 	depends on I2C && GPIO && ZEPHYR_HAL_ST_MODULE
 	help
 	  Reads the onboard VL53L1X Time-of-Flight sensor on the X-NUCLEO-53L1A1
 	  shield over I2C1 (using STMPE1600@0x42 pin 15 for XSHUT) and streams
-	  newline-delimited JSON measurements over a TCP port.
+	  newline-delimited JSON measurements over USB Virtual UART 3 (ttyACM2).
 
-if APP_TOF_TCP_GATE
-
-config APP_TOF_TCP_PORT
-	int "TCP listening port for VL53L1X JSON stream"
-	default 4503
-	range 1 65535
-	help
-	  TCP port on which the firmware streams newline-delimited JSON
-	  readings from the VL53L1X sensor.
+if APP_TOF_GATE
 
 config APP_TOF_RATE_HZ
 	int "VL53L1X measurement & JSON streaming rate (Hz)"
@@ -186,63 +143,32 @@ config APP_TOF_I2C_ADDR
 	  Default 7-bit I2C address of the onboard VL53L1X sensor on
 	  X-NUCLEO-53L1A1 (0x29 = 8-bit 0x52).
 
-endif # APP_TOF_TCP_GATE
+endif # APP_TOF_GATE
 
 endmenu
 
 config APP_STATUS_LED
-	bool "Drive Nucleo status LEDs for network, service connectivity, and inactivity"
+	bool "Drive Nucleo status LEDs for Virtual UART 1/3 connection and inactivity"
 	default y
 	depends on GPIO
 	help
-	  Drives board led1 (green) when Ethernet is down or has no IPv4 address,
-	  led0 (blue) when any enabled TCP service (port 4501, 4502, or 4503) has
-	  no connected client, and led2 (red) when no gateway data activity has
-	  occurred for the configured inactivity timeout.
+	  Drives board status LEDs (all-OFF = healthy):
+	  - led0 (blue):  ON when Virtual UART 1 (Thread RCP) is not connected.
+	  - led1 (green): ON when Virtual UART 3 (ToF sensor) is not connected.
+	  - led2 (red):   ON when no traffic has occurred on Virtual UART 1
+	                  (Thread RCP) for the configured inactivity timeout.
 
 if APP_STATUS_LED
 
 config APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC
-	int "Gateway inactivity timeout for red LED (seconds)"
+	int "Virtual UART 1 inactivity timeout for red LED (seconds)"
 	default 600
 	range 1 86400
 	help
-	  Duration without data activity on the UART<->TCP or Thread RCP<->TCP
-	  bridges before lighting the red status LED (led2). Continuous VL53L1X
-	  ToF streaming is intentionally excluded from activity tracking so
-	  an idle bridge is still surfaced. Defaults to 600 seconds (10 minutes).
+	  Duration without traffic on Virtual UART 1 (Thread RCP gateway) before
+	  lighting the red status LED (led2). Defaults to 600 seconds (10 minutes).
 
 endif # APP_STATUS_LED
-
-menu "TCP session robustness"
-
-config APP_TCP_KEEPALIVE_IDLE_SEC
-	int "TCP keepalive idle time before first probe (seconds)"
-	default 10
-	range 1 7200
-	help
-	  Seconds a TCP connection must sit idle before the stack sends the
-	  first keepalive probe. A dead peer is detected after approximately
-	  idle + intvl * cnt seconds (default 25 s).
-
-config APP_TCP_KEEPALIVE_INTVL_SEC
-	int "TCP keepalive probe interval (seconds)"
-	default 5
-	range 1 600
-	help
-	  Seconds between unacknowledged TCP keepalive probes. A dead peer is
-	  detected after approximately idle + intvl * cnt seconds (default 25 s).
-
-config APP_TCP_KEEPALIVE_CNT
-	int "TCP keepalive probe count before dropping connection"
-	default 3
-	range 1 20
-	help
-	  Number of unacknowledged keepalive probes before the socket is closed.
-	  A dead peer is detected after approximately idle + intvl * cnt seconds
-	  (default 25 s).
-
-endmenu
 
 endmenu
 

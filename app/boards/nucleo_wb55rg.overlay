@@ -2,8 +2,12 @@
  * Devicetree overlay for NUCLEO-WB55RG (STM32WB55RG Cortex-M4)
  *
  * - Detaches Zephyr console/shell from USART1 so USART1 is dedicated to the
- *   UART<->TCP bridge at 460800 baud (PB6 TX / PB7 RX).
- * - Exposes a USB CDC-NCM virtual Ethernet gadget over zephyr_udc0 (PA11/PA12).
+ *   USB <-> UART bridge (PB6 TX / PB7 RX, default 115200 8N1, dynamically
+ *   reconfigured from host CDC-ACM line coding).
+ * - Exposes 3 USB CDC-ACM virtual UARTs over zephyr_udc0 (PA11/PA12):
+ *     1. cdc_acm_rcp  (ttyACM0): Cortex-M0+ Thread RCP Spinel HDLC gateway
+ *     2. cdc_acm_uart (ttyACM1): USB <-> physical USART1 bridge
+ *     3. cdc_acm_tof  (ttyACM2): VL53L1X Time-of-Flight NDJSON streamer
  */
 
 / {
@@ -14,21 +18,40 @@
 
 	aliases {
 		uart-gate = &usart1;
+		usb-rcp = &cdc_acm_rcp;
+		usb-uart = &cdc_acm_uart;
+		usb-tof = &cdc_acm_tof;
+	};
+};
+
+&zephyr_udc0 {
+	cdc_acm_rcp: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+		label = "Thread RCP";
+		rx-fifo-size = <1024>;
+		tx-fifo-size = <1024>;
 	};
 
-	cdc_ncm_eth0: cdc_ncm_eth0 {
-		compatible = "zephyr,cdc-ncm-ethernet";
-		/* Locally administered unicast MAC addresses (host vs device) */
-		remote-mac-address = "02005E005301";
-		local-mac-address = [02 00 5e 00 53 02];
+	cdc_acm_uart: cdc_acm_uart1 {
+		compatible = "zephyr,cdc-acm-uart";
+		label = "USART1 Bridge";
+		rx-fifo-size = <1024>;
+		tx-fifo-size = <1024>;
+	};
+
+	cdc_acm_tof: cdc_acm_uart2 {
+		compatible = "zephyr,cdc-acm-uart";
+		label = "VL53L1X ToF";
+		rx-fifo-size = <1024>;
+		tx-fifo-size = <1024>;
 	};
 };
 
 &usart1 {
-	current-speed = <460800>;
+	current-speed = <115200>;
 	/*
-	 * 8-byte RX/TX FIFO: at 460800 baud a single-byte RDR overruns after
-	 * ~21.7 us of IRQ latency; the FIFO extends that to ~170 us.
+	 * 8-byte RX/TX FIFO: reduces overrun risk when the host dynamically
+	 * selects higher baud rates (e.g. 460800+).
 	 */
 	fifo-enable;
 	status = "okay";

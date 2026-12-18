@@ -1,5 +1,5 @@
 /*
- * STM32WB55 Cortex-M0+ Thread RCP (IPCC/SRAM2 Spinel HDLC) <-> TCP gateway
+ * STM32WB55 Cortex-M0+ Thread RCP (IPCC/SRAM2 Spinel HDLC) <-> USB Virtual UART 1
  */
 
 #ifndef APP_THREAD_RCP_GATE_H_

@@ -1,5 +1,5 @@
 /*
- * X-NUCLEO-53L1A1 (VL53L1X Time-of-Flight sensor) -> NDJSON TCP server (port 4503)
+ * X-NUCLEO-53L1A1 (VL53L1X Time-of-Flight sensor) -> NDJSON USB Virtual UART 3
  *
  * Hardware mapping on NUCLEO-WB55RG + X-NUCLEO-53L1A1 (UM2359):
  *   - I2C bus:    arduino_i2c (&i2c1, PB8 SCL / PB9 SDA, 400 kHz)
@@ -8,13 +8,15 @@
  *   - Sensor:     VL53L1X center sensor @ 0x29 (7-bit I2C address)
  *
  * Streams newline-delimited JSON (NDJSON) readings at CONFIG_APP_TOF_RATE_HZ
- * (default 4 Hz / 250 ms hardware-timed autonomous continuous ranging) to the
- * connected TCP client on CONFIG_APP_TOF_TCP_PORT (default 4503).
+ * (default 4 Hz / 250 ms hardware-timed autonomous continuous ranging) to USB
+ * Virtual UART 3 (ttyACM2, alias 'usb-tof') while the host has the port open.
+ * Operates completely independently from Virtual UARTs 1 and 2: if disconnected
+ * or if the host stops reading, readings are skipped without blocking.
  */
 
-#include "tof_tcp_gate.h"
+#include "tof_usb_gate.h"
 #include "status_led.h"
-#include "tcp_server.h"
+#include "usb_cdc.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -24,20 +26,26 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/i2c.h>
+#include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/net/socket.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/ring_buffer.h>
 #include <zephyr/sys/util.h>
 
 #include "vl53l1_api.h"
 #include "vl53l1_platform.h"
 
-LOG_MODULE_REGISTER(tof_tcp_gate, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(tof_usb_gate, LOG_LEVEL_INF);
+
+#define USB_TOF_NODE DT_ALIAS(usb_tof)
+BUILD_ASSERT(DT_NODE_HAS_STATUS_OKAY(USB_TOF_NODE),
+	     "Devicetree alias 'usb-tof' must point to an enabled CDC-ACM UART");
 
 #define TOF_THREAD_STACK_SIZE    2560
-/* ToF is deliberately lower priority than the UART and Thread RCP bridges. */
+/* ToF is deliberately lower priority than the Thread RCP bridge. */
 #define TOF_THREAD_PRIORITY      GATE_TOF_THREAD_PRIORITY
 
 #define EXP1_CENTER_XSHUT_PIN    15U
@@ -46,6 +54,9 @@ LOG_MODULE_REGISTER(tof_tcp_gate, LOG_LEVEL_INF);
 
 #define TOF_I2C_MAX_WRITE_LEN    256U
 #define TOF_JSON_BUF_SIZE        192U
+#define TOF_TX_RING_BUF_SIZE     512U
+
+static const struct device *const cdc_dev = DEVICE_DT_GET(USB_TOF_NODE);
 
 static const struct i2c_dt_spec tof_i2c = {
 	.bus = DEVICE_DT_GET(DT_NODELABEL(arduino_i2c)),
@@ -71,8 +82,12 @@ static VL53L1_Dev_t vl53l1_dev;
 static uint8_t vl53l1_i2c_tx_buf[TOF_I2C_MAX_WRITE_LEN + 2U];
 static bool sensor_initialized;
 
-K_THREAD_STACK_DEFINE(tof_server_stack, TOF_THREAD_STACK_SIZE);
-static struct k_thread tof_server_thread;
+RING_BUF_DECLARE(tof_tx_ring, TOF_TX_RING_BUF_SIZE);
+static K_SEM_DEFINE(tof_conn_sem, 0, 1);
+static atomic_t usb_connected = ATOMIC_INIT(0);
+
+K_THREAD_STACK_DEFINE(tof_thread_stack, TOF_THREAD_STACK_SIZE);
+static struct k_thread tof_thread;
 
 /* =========================================================================
  * ST VL53L1X Platform Abstraction Layer (I2C + timing over Zephyr APIs)
@@ -371,7 +386,7 @@ static int tof_sensor_init(void)
 }
 
 /* =========================================================================
- * TCP JSON Server (port 4503)
+ * USB CDC-ACM Virtual UART 3 NDJSON Streamer
  * ========================================================================= */
 
 static void fp1616_to_hundredths(FixPoint1616_t fp, uint32_t *whole, uint32_t *frac)
@@ -388,44 +403,35 @@ static void fp1616_to_hundredths(FixPoint1616_t fp, uint32_t *whole, uint32_t *f
 	*frac = f;
 }
 
-static bool tcp_client_still_connected(int sock)
+static void tof_usb_write_line(const char *line, size_t len)
 {
-	uint8_t discard[32];
+	if (atomic_get(&usb_connected) == 0 || len == 0U) {
+		return;
+	}
 
-	while (true) {
-		ssize_t n = zsock_recv(sock, discard, sizeof(discard), ZSOCK_MSG_DONTWAIT);
-
-		if (n == 0) {
-			return false;
-		}
-
-		if (n < 0) {
-			if (errno == EAGAIN || errno == EWOULDBLOCK) {
-				return true;
-			}
-			if (errno == EINTR) {
-				continue;
-			}
-			return false;
-		}
+	/*
+	 * All-or-nothing enqueue so a slow reader never causes partial JSON
+	 * lines or blocks the sensor thread.
+	 */
+	if (ring_buf_space_get(&tof_tx_ring) >= (uint32_t)len) {
+		(void)ring_buf_put(&tof_tx_ring, (const uint8_t *)line, (uint32_t)len);
+		uart_irq_tx_enable(cdc_dev);
 	}
 }
 
-static int send_error_json(int sock, const char *err_code)
+static void send_error_json(const char *err_code)
 {
 	char buf[96];
 	int len = snprintk(buf, sizeof(buf),
 			   "{\"ts_ms\":%lld,\"error\":\"%s\"}\n",
 			   (long long)k_uptime_get(), err_code);
 
-	if (len <= 0 || (size_t)len >= sizeof(buf)) {
-		return -ENOMEM;
+	if (len > 0 && (size_t)len < sizeof(buf)) {
+		tof_usb_write_line(buf, (size_t)len);
 	}
-
-	return tcp_send_all(sock, buf, (size_t)len, NULL);
 }
 
-static int send_measurement_json(int sock, const VL53L1_RangingMeasurementData_t *meas)
+static void send_measurement_json(const VL53L1_RangingMeasurementData_t *meas)
 {
 	char buf[TOF_JSON_BUF_SIZE];
 	uint32_t sig_w, sig_f;
@@ -448,26 +454,81 @@ static int send_measurement_json(int sock, const VL53L1_RangingMeasurementData_t
 			   amb_w, amb_f,
 			   spads);
 
-	if (len <= 0 || (size_t)len >= sizeof(buf)) {
-		return -ENOMEM;
+	if (len > 0 && (size_t)len < sizeof(buf)) {
+		tof_usb_write_line(buf, (size_t)len);
 	}
-
-	return tcp_send_all(sock, buf, (size_t)len, NULL);
 }
 
-static void handle_client_session(int client_sock)
+static void cdc_tof_isr_cb(const struct device *dev, void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	while (true) {
+		uart_irq_update(dev);
+		if (uart_irq_is_pending(dev) <= 0) {
+			break;
+		}
+
+		if (uart_irq_rx_ready(dev) > 0) {
+			uint8_t discard[32];
+
+			while (uart_fifo_read(dev, discard, sizeof(discard)) > 0) {
+			}
+		}
+
+		if (uart_irq_tx_ready(dev) > 0) {
+			if (atomic_get(&usb_connected) == 0) {
+				uart_irq_tx_disable(dev);
+				continue;
+			}
+
+			uint8_t *data;
+			uint32_t avail = ring_buf_get_ptr(&tof_tx_ring, &data, 0U);
+
+			if (avail == 0U) {
+				uart_irq_tx_disable(dev);
+			} else {
+				uint32_t to_send = MIN(avail, 256U);
+				int sent = uart_fifo_fill(dev, data, (int)to_send);
+
+				if (sent > 0) {
+					ring_buf_consume(&tof_tx_ring, (uint32_t)sent);
+				} else {
+					break;
+				}
+			}
+		}
+	}
+}
+
+static void on_tof_conn_change(bool connected)
+{
+	if (connected) {
+		uart_irq_tx_disable(cdc_dev);
+		ring_buf_reset(&tof_tx_ring);
+		atomic_set(&usb_connected, 1);
+		uart_irq_rx_enable(cdc_dev);
+		status_led_uart3_set_connected(true);
+		k_sem_give(&tof_conn_sem);
+	} else {
+		atomic_set(&usb_connected, 0);
+		uart_irq_tx_disable(cdc_dev);
+		status_led_uart3_set_connected(false);
+		k_sem_give(&tof_conn_sem);
+	}
+}
+
+static void run_tof_session(void)
 {
 	bool ranging_active = false;
 
-	status_led_service_set_connected(STATUS_LED_SVC_TOF, true);
+	LOG_INF("ToF USB session started");
 
-	while (tcp_client_still_connected(client_sock)) {
+	while (atomic_get(&usb_connected) != 0) {
 		if (!sensor_initialized) {
 			if (tof_sensor_init() != 0) {
-				if (send_error_json(client_sock, "sensor_unavailable") < 0) {
-					break;
-				}
-				k_msleep(1000);
+				send_error_json("sensor_unavailable");
+				(void)k_sem_take(&tof_conn_sem, K_MSEC(1000));
 				continue;
 			}
 		}
@@ -478,10 +539,8 @@ static void handle_client_session(int client_sock)
 			if (status != VL53L1_ERROR_NONE) {
 				LOG_ERR("VL53L1_StartMeasurement failed (%d)", status);
 				sensor_initialized = false;
-				if (send_error_json(client_sock, "start_failed") < 0) {
-					break;
-				}
-				k_msleep(1000);
+				send_error_json("start_failed");
+				(void)k_sem_take(&tof_conn_sem, K_MSEC(1000));
 				continue;
 			}
 			ranging_active = true;
@@ -494,10 +553,8 @@ static void handle_client_session(int client_sock)
 			(void)VL53L1_StopMeasurement(&vl53l1_dev);
 			ranging_active = false;
 			sensor_initialized = false;
-			if (send_error_json(client_sock, "read_timeout") < 0) {
-				break;
-			}
-			k_msleep(500);
+			send_error_json("read_timeout");
+			(void)k_sem_take(&tof_conn_sem, K_MSEC(500));
 			continue;
 		}
 
@@ -509,10 +566,8 @@ static void handle_client_session(int client_sock)
 			(void)VL53L1_StopMeasurement(&vl53l1_dev);
 			ranging_active = false;
 			sensor_initialized = false;
-			if (send_error_json(client_sock, "read_failed") < 0) {
-				break;
-			}
-			k_msleep(500);
+			send_error_json("read_failed");
+			(void)k_sem_take(&tof_conn_sem, K_MSEC(500));
 			continue;
 		}
 
@@ -529,26 +584,17 @@ static void handle_client_session(int client_sock)
 			continue;
 		}
 
-		/*
-		 * ToF streaming intentionally does not call status_led_activity():
-		 * readings are periodic, and the red inactivity LED tracks UART /
-		 * Thread RCP bridge traffic only.
-		 */
-		if (send_measurement_json(client_sock, &meas) < 0) {
-			LOG_INF("ToF TCP client disconnected on send");
-			break;
-		}
+		send_measurement_json(&meas);
 	}
 
 	if (ranging_active) {
 		(void)VL53L1_StopMeasurement(&vl53l1_dev);
 	}
 
-	status_led_service_set_connected(STATUS_LED_SVC_TOF, false);
-	LOG_INF("ToF TCP session closed");
+	LOG_INF("ToF USB session closed");
 }
 
-static void tof_server_entry(void *p1, void *p2, void *p3)
+static void tof_thread_entry(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
@@ -556,20 +602,43 @@ static void tof_server_entry(void *p1, void *p2, void *p3)
 
 	/* Probe and configure VL53L1X at boot (non-fatal if shield is absent). */
 	if (tof_sensor_init() != 0) {
-		LOG_WRN("VL53L1X initial probe failed; will retry on client connect");
+		LOG_WRN("VL53L1X initial probe failed; will retry when Virtual UART 3 connects");
 	}
 
-	tcp_server_run(CONFIG_APP_TOF_TCP_PORT, "VL53L1X JSON server",
-		       handle_client_session);
+	while (true) {
+		while (atomic_get(&usb_connected) == 0) {
+			(void)k_sem_take(&tof_conn_sem, K_FOREVER);
+		}
+
+		run_tof_session();
+	}
 }
 
-int tof_tcp_gate_start(void)
+int tof_usb_gate_start(void)
 {
-	k_thread_create(&tof_server_thread, tof_server_stack,
-			K_THREAD_STACK_SIZEOF(tof_server_stack),
-			tof_server_entry, NULL, NULL, NULL,
+	int err;
+
+	if (!device_is_ready(cdc_dev)) {
+		LOG_ERR("Virtual UART 3 (ToF CDC-ACM) is not ready");
+		return -ENODEV;
+	}
+
+	err = uart_irq_callback_user_data_set(cdc_dev, cdc_tof_isr_cb, NULL);
+	if (err < 0) {
+		LOG_ERR("Failed to register ToF CDC-ACM callback (%d)", err);
+		return err;
+	}
+
+	uart_irq_tx_disable(cdc_dev);
+	uart_irq_rx_enable(cdc_dev);
+
+	usb_cdc_register_port(USB_CDC_PORT_TOF, cdc_dev, on_tof_conn_change, NULL);
+
+	k_thread_create(&tof_thread, tof_thread_stack,
+			K_THREAD_STACK_SIZEOF(tof_thread_stack),
+			tof_thread_entry, NULL, NULL, NULL,
 			TOF_THREAD_PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&tof_server_thread, "tof_tcp_gate");
+	k_thread_name_set(&tof_thread, "tof_usb_gate");
 
 	return 0;
 }

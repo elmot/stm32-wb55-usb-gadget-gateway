@@ -1,11 +1,11 @@
 /*
  * Board status LEDs (all-OFF = healthy):
  *
- * - led1 (green, LD2): ON when USB Ethernet is down or has no IPv4 address.
- * - led0 (blue,  LD1): ON when any enabled gateway service has no TCP client.
- * - led2 (red,   LD3): ON when no UART or Thread RCP bridge data activity has
- *   occurred for CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC seconds
- *   (default 600 s / 10 min). ToF streaming is intentionally excluded.
+ * - led0 (blue,  LD1): ON when Virtual UART 1 (Thread RCP) is not connected.
+ * - led1 (green, LD2): ON when Virtual UART 3 (ToF sensor) is not connected.
+ * - led2 (red,   LD3): ON when no traffic has occurred on Virtual UART 1
+ *   (Thread RCP) for CONFIG_APP_STATUS_LED_INACTIVITY_TIMEOUT_SEC seconds
+ *   (default 600 s / 10 min).
  */
 
 #include "status_led.h"
@@ -18,85 +18,61 @@
 #include <zephyr/kernel.h>
 
 /* -------------------------------------------------------------------------
- * Green LED (led1 / LD2): ON when Ethernet is down or has no IPv4 address
- * ------------------------------------------------------------------------- */
-#if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led1))
-static const struct gpio_dt_spec net_led = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
-static bool net_led_ready;
-
-static void net_led_init(void)
-{
-	/* Start ON until Ethernet is UP and an IPv4 address is assigned. */
-	if (gpio_is_ready_dt(&net_led) &&
-	    gpio_pin_configure_dt(&net_led, GPIO_OUTPUT_ACTIVE) == 0) {
-		net_led_ready = true;
-	}
-}
-
-void status_led_net_set_ready(bool ready)
-{
-	if (net_led_ready) {
-		(void)gpio_pin_set_dt(&net_led, ready ? 0 : 1);
-	}
-}
-#else
-static inline void net_led_init(void) {}
-void status_led_net_set_ready(bool ready) { ARG_UNUSED(ready); }
-#endif
-
-/* -------------------------------------------------------------------------
- * Blue LED (led0 / LD1): ON when any enabled gateway service is disconnected
+ * Blue LED (led0 / LD1): ON when Virtual UART 1 (Thread RCP) is disconnected
  * ------------------------------------------------------------------------- */
 #if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led0))
-#define REQUIRED_SERVICES_MASK \
-	(STATUS_LED_SVC_UART | \
-	 (IS_ENABLED(CONFIG_APP_THREAD_RCP_GATE) ? STATUS_LED_SVC_THREAD_RCP : 0U) | \
-	 (IS_ENABLED(CONFIG_APP_TOF_TCP_GATE) ? STATUS_LED_SVC_TOF : 0U))
+static const struct gpio_dt_spec uart1_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
+static bool uart1_led_ready;
 
-static const struct gpio_dt_spec svc_led = GPIO_DT_SPEC_GET(DT_ALIAS(led0), gpios);
-static bool svc_led_ready;
-static uint32_t connected_services;
-static struct k_spinlock svc_led_lock;
-
-static void svc_led_init(void)
+static void uart1_led_init(void)
 {
-	/* Start ON until every enabled gateway service has a connected client. */
-	if (gpio_is_ready_dt(&svc_led) &&
-	    gpio_pin_configure_dt(&svc_led, GPIO_OUTPUT_ACTIVE) == 0) {
-		svc_led_ready = true;
+	/* Start ON until Virtual UART 1 is connected. */
+	if (gpio_is_ready_dt(&uart1_led) &&
+	    gpio_pin_configure_dt(&uart1_led, GPIO_OUTPUT_ACTIVE) == 0) {
+		uart1_led_ready = true;
 	}
 }
 
-void status_led_service_set_connected(enum status_led_service svc, bool connected)
+void status_led_uart1_set_connected(bool connected)
 {
-	k_spinlock_key_t key = k_spin_lock(&svc_led_lock);
-
-	if (connected) {
-		connected_services |= (uint32_t)svc;
-	} else {
-		connected_services &= ~(uint32_t)svc;
+	if (uart1_led_ready) {
+		(void)gpio_pin_set_dt(&uart1_led, connected ? 0 : 1);
 	}
-
-	if (svc_led_ready) {
-		bool all_connected =
-			(connected_services & REQUIRED_SERVICES_MASK) == REQUIRED_SERVICES_MASK;
-
-		(void)gpio_pin_set_dt(&svc_led, all_connected ? 0 : 1);
-	}
-
-	k_spin_unlock(&svc_led_lock, key);
 }
 #else
-static inline void svc_led_init(void) {}
-void status_led_service_set_connected(enum status_led_service svc, bool connected)
-{
-	ARG_UNUSED(svc);
-	ARG_UNUSED(connected);
-}
+static inline void uart1_led_init(void) {}
+void status_led_uart1_set_connected(bool connected) { ARG_UNUSED(connected); }
 #endif
 
 /* -------------------------------------------------------------------------
- * Red LED (led2 / LD3): ON after 10 minutes with no gateway data activity
+ * Green LED (led1 / LD2): ON when Virtual UART 3 (ToF sensor) is disconnected
+ * ------------------------------------------------------------------------- */
+#if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led1))
+static const struct gpio_dt_spec uart3_led = GPIO_DT_SPEC_GET(DT_ALIAS(led1), gpios);
+static bool uart3_led_ready;
+
+static void uart3_led_init(void)
+{
+	/* Start ON until Virtual UART 3 is connected. */
+	if (gpio_is_ready_dt(&uart3_led) &&
+	    gpio_pin_configure_dt(&uart3_led, GPIO_OUTPUT_ACTIVE) == 0) {
+		uart3_led_ready = true;
+	}
+}
+
+void status_led_uart3_set_connected(bool connected)
+{
+	if (uart3_led_ready) {
+		(void)gpio_pin_set_dt(&uart3_led, connected ? 0 : 1);
+	}
+}
+#else
+static inline void uart3_led_init(void) {}
+void status_led_uart3_set_connected(bool connected) { ARG_UNUSED(connected); }
+#endif
+
+/* -------------------------------------------------------------------------
+ * Red LED (led2 / LD3): ON after 10 minutes with no Virtual UART 1 traffic
  * ------------------------------------------------------------------------- */
 #if defined(CONFIG_APP_STATUS_LED) && DT_NODE_EXISTS(DT_ALIAS(led2))
 #define INACTIVITY_TIMEOUT_MS \
@@ -152,7 +128,7 @@ static void inactivity_led_init(void)
 	}
 }
 
-void status_led_activity(void)
+void status_led_uart1_activity(void)
 {
 	bool need_reschedule = false;
 
@@ -176,12 +152,12 @@ void status_led_activity(void)
 }
 #else
 static inline void inactivity_led_init(void) {}
-void status_led_activity(void) {}
+void status_led_uart1_activity(void) {}
 #endif
 
 void status_led_init(void)
 {
-	net_led_init();
-	svc_led_init();
+	uart1_led_init();
+	uart3_led_init();
 	inactivity_led_init();
 }

@@ -6,9 +6,8 @@ project(stm32wb55_gateway)
 target_sources(app PRIVATE
     src/main.c
     src/status_led.c
-    src/tcp_server.c
-    src/usb_net.c
-    src/uart_tcp_gate.c
+    src/usb_cdc.c
+    src/uart_usb_gate.c
 )
 
 if(CONFIG_APP_THREAD_RCP_GATE)
@@ -29,7 +28,7 @@ if(CONFIG_APP_THREAD_RCP_GATE)
     zephyr_linker_sources(SECTIONS "${ZEPHYR_BASE}/soc/st/stm32/stm32wbx/ipm.ld")
 endif()
 
-if(CONFIG_APP_TOF_TCP_GATE)
+if(CONFIG_APP_TOF_GATE)
     set(VL53L1X_API_DIR "${ZEPHYR_HAL_ST_MODULE_DIR}/sensor/vl53l1x/api/core")
 
     target_include_directories(app PRIVATE
@@ -37,7 +36,7 @@ if(CONFIG_APP_TOF_TCP_GATE)
         "${ZEPHYR_BASE}/drivers/sensor/st/vl53l1x"
     )
     target_sources(app PRIVATE
-        src/tof_tcp_gate.c
+        src/tof_usb_gate.c
         "${VL53L1X_API_DIR}/src/vl53l1_api.c"
         "${VL53L1X_API_DIR}/src/vl53l1_api_calibration.c"
         "${VL53L1X_API_DIR}/src/vl53l1_wait.c"
