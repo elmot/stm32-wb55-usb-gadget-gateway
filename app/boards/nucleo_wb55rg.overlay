@@ -34,7 +34,7 @@
 
 	cdc_acm_uart: cdc_acm_uart1 {
 		compatible = "zephyr,cdc-acm-uart";
-		label = "USART1 Bridge";
+		label = "USART Bridge";
 		rx-fifo-size = <1024>;
 		tx-fifo-size = <1024>;
 	};
