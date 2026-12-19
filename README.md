@@ -34,8 +34,22 @@ All three virtual UARTs operate independently — if the ToF sensor UART (or any
 ## Hardware Requirements
 
 - **NUCLEO-WB55RG** board with **ST-LINK** (for flashing/power) and **USB_USER** (`CN1`, Micro-USB) connected to the host.
-- **Cortex-M0+ firmware**: for Virtual UART 1, flash ST's `stm32wb5x_Thread_RCP_fw.bin` (from STM32CubeWB) onto CPU2 via STM32CubeProgrammer / FUS.
+- **Cortex-M0+ Thread RCP firmware**: `stm32wb5x_Thread_RCP_fw.bin` must be pre-flashed onto CPU2 (see [Pre-flashing the Thread RCP Firmware](#pre-flashing-the-thread-rcp-firmware)).
 - **ToF shield**: for Virtual UART 3, attach an **X-NUCLEO-53L1A1** shield to the Nucleo Arduino R3 headers.
+
+## Pre-flashing the Thread RCP Firmware
+
+Before using Virtual UART 1 (Thread RCP), STMicroelectronics' **OpenThread Radio Co-Processor (RCP)** wireless coprocessor firmware (`stm32wb5x_Thread_RCP_fw.bin`) **must be pre-flashed** onto the STM32WB55 Cortex-M0+ core (CPU2). This repository builds only the Cortex-M4 Zephyr application firmware.
+
+Pre-flashing requires:
+- **STM32CubeProgrammer** (to interact with the STM32WB Firmware Upgrade Service / FUS).
+- **`stm32wb5x_Thread_RCP_fw.bin`** from the official **STM32CubeWB** MCU Package (`Projects/STM32WB_Copro_Wireless_Binaries/STM32WB5x/`).
+
+Due to STMicroelectronics licensing restrictions, `stm32wb5x_Thread_RCP_fw.bin` is not bundled in this repository. Because the FUS upgrade and wireless stack flashing sequence is sensitive to the board's existing FUS version, target flash address, and option bytes, please refer directly to the official STMicroelectronics documentation for exact instructions:
+- `Release_Notes.html` inside the STM32CubeWB `STM32WB_Copro_Wireless_Binaries/STM32WB5x/` directory (lists required FUS version, start addresses, and flashing steps)
+- **AN5185** — *ST firmware upgrade services for STM32WB Series*
+- **UM2237** — *STM32CubeProgrammer software description*
+- [STM32WB FUS Wiki](https://wiki.st.com/stm32mcu/wiki/Connectivity:STM32WB_FUS)
 
 ## Building with Docker
 
